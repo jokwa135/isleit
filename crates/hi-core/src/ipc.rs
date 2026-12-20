@@ -1,0 +1,290 @@
+//! Local JSON-RPC 2.0 server on 127.0.0.1 with a random per-session token written to `rpc.json`.
+//! Mirrors Rustyfiles' HyperDownload add-on IPC convention so Rustyfiles can seamlessly push
+//! live transfer/download progress, send files to the Shelf, sync HyperGlass sliders, and toggle the island.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::agents::{AgentEventPayload, LiveActivity};
+
+#[derive(Clone, Debug)]
+pub enum IpcCommand {
+    Show,
+    Hide,
+    Toggle,
+    SetWidget(String),
+    ShelfAdd(Vec<PathBuf>),
+    ActivityUpdate(LiveActivity),
+    ActivityClear(String),
+    SyncGlass {
+        frost: Option<f32>,
+        tint: Option<f32>,
+        refraction: Option<f32>,
+        saturation: Option<f32>,
+        dark: Option<bool>,
+    },
+    AgentEvent(AgentEventPayload),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcInfo {
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+}
+
+fn generate_token() -> String {
+    let now = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let pid = std::process::id();
+    let mut h = Sha256::new();
+    h.update(format!("hyperisle-{pid}-{now}").as_bytes());
+    h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Starts the JSON-RPC 2.0 HTTP server on an ephemeral loopback port and writes `rpc.json`.
+pub fn start_rpc_server<F>(data_dir: &Path, on_cmd: F) -> anyhow::Result<RpcInfo>
+where
+    F: Fn(IpcCommand) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let token = generate_token();
+    let info = RpcInfo {
+        port,
+        token: token.clone(),
+        pid: std::process::id(),
+    };
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(
+        data_dir.join("rpc.json"),
+        serde_json::to_vec_pretty(&info).unwrap_or_default(),
+    )?;
+
+    let handler = Arc::new(on_cmd);
+    std::thread::Builder::new()
+        .name("hi-rpc".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tok = token.clone();
+                let h = handler.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_http_conn(stream, &tok, &*h);
+                });
+            }
+        })?;
+
+    Ok(info)
+}
+
+fn handle_http_conn<F>(
+    mut stream: std::net::TcpStream,
+    expected_token: &str,
+    on_cmd: &F,
+) -> std::io::Result<()>
+where
+    F: Fn(IpcCommand),
+{
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut content_length = 0usize;
+    let mut line = String::new();
+    // Read request line + headers
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse().unwrap_or(0);
+        }
+    }
+    if content_length == 0 || content_length > 2 * 1024 * 1024 {
+        return write_json_response(&mut stream, 400, json!({"error": "invalid body"}));
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body)?;
+
+    let req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return write_json_response(&mut stream, 400, json!({"error": "invalid json"})),
+    };
+
+    let id = req.get("id").cloned().unwrap_or(json!(1));
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    // Token check (passed either as params.token or params[0] = "token:<secret>")
+    let provided = params
+        .get("token")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            params
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("token:"))
+        });
+    if provided != Some(expected_token) {
+        return write_json_response(
+            &mut stream,
+            401,
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": "unauthorized"}}),
+        );
+    }
+
+    let result = dispatch_rpc(method, &params, on_cmd);
+    let resp = match result {
+        Ok(val) => json!({"jsonrpc": "2.0", "id": id, "result": val}),
+        Err(msg) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": msg}}),
+    };
+    write_json_response(&mut stream, 200, resp)
+}
+
+fn dispatch_rpc<F>(method: &str, params: &Value, on_cmd: &F) -> Result<Value, String>
+where
+    F: Fn(IpcCommand),
+{
+    match method {
+        "hyperisle.ping" => Ok(json!({
+            "name": "HyperIsle",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+        "hyperisle.show" => {
+            on_cmd(IpcCommand::Show);
+            Ok(json!({"ok": true}))
+        }
+        "hyperisle.hide" => {
+            on_cmd(IpcCommand::Hide);
+            Ok(json!({"ok": true}))
+        }
+        "hyperisle.toggle" => {
+            on_cmd(IpcCommand::Toggle);
+            Ok(json!({"ok": true}))
+        }
+        "hyperisle.setWidget" => {
+            let widget = params
+                .get("widget")
+                .and_then(Value::as_str)
+                .ok_or("missing widget")?;
+            on_cmd(IpcCommand::SetWidget(widget.to_string()));
+            Ok(json!({"ok": true}))
+        }
+        "hyperisle.shelfAdd" => {
+            let paths: Vec<PathBuf> = params
+                .get("paths")
+                .and_then(Value::as_array)
+                .ok_or("missing paths")?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+            let count = paths.len();
+            on_cmd(IpcCommand::ShelfAdd(paths));
+            Ok(json!({"added": count}))
+        }
+        "hyperisle.activityUpdate" => {
+            let act = LiveActivity {
+                id: params.get("id").and_then(Value::as_str).unwrap_or("op").into(),
+                kind: params.get("kind").and_then(Value::as_str).unwrap_or("copy").into(),
+                label: params.get("label").and_then(Value::as_str).unwrap_or("Working").into(),
+                progress: params.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                speed_bps: params.get("speed_bps").and_then(Value::as_u64).unwrap_or(0),
+                eta_secs: params.get("eta_secs").and_then(Value::as_u64),
+                paused: params.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                updated_at: Utc::now(),
+            };
+            on_cmd(IpcCommand::ActivityUpdate(act));
+            Ok(json!({"ok": true}))
+        }
+        "hyperisle.activityClear" => {
+            let id = params.get("id").and_then(Value::as_str).unwrap_or("op").into();
+            on_cmd(IpcCommand::ActivityClear(id));
+            Ok(json!({"ok": true}))
+        }
+        "hyperisle.syncGlass" => {
+            on_cmd(IpcCommand::SyncGlass {
+                frost: params.get("frost").and_then(Value::as_f64).map(|v| v as f32),
+                tint: params.get("tint").and_then(Value::as_f64).map(|v| v as f32),
+                refraction: params.get("refraction").and_then(Value::as_f64).map(|v| v as f32),
+                saturation: params.get("saturation").and_then(Value::as_f64).map(|v| v as f32),
+                dark: params.get("dark").and_then(Value::as_bool),
+            });
+            Ok(json!({"ok": true}))
+        }
+        "hyperisle.agentEvent" => {
+            let ev: AgentEventPayload = serde_json::from_value(
+                params.get("event").cloned().unwrap_or_else(|| params.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+            on_cmd(IpcCommand::AgentEvent(ev));
+            Ok(json!({"ok": true}))
+        }
+        _ => Err(format!("unknown method: {method}")),
+    }
+}
+
+fn write_json_response(stream: &mut std::net::TcpStream, status: u16, body: Value) -> std::io::Result<()> {
+    let payload = body.to_string();
+    let status_text = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn rpc_server_authenticates_and_dispatches() {
+        let tmp = std::env::temp_dir().join(format!("hi-rpc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = received.clone();
+        let info = start_rpc_server(&tmp, move |cmd| {
+            rec_clone.lock().unwrap().push(format!("{cmd:?}"));
+        })
+        .unwrap();
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "hyperisle.shelfAdd",
+            "params": { "token": info.token, "paths": ["D:\\test.txt"] }
+        })
+        .to_string();
+        let req = format!(
+            "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("200 OK"), "{resp}");
+        assert!(resp.contains("\"added\":1"), "{resp}");
+        assert_eq!(received.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,0 +1,228 @@
+//! System pulse (CPU, RAM, Battery), fullscreen/foreground app detection for smart tucking,
+//! shell open / DirectLook preview, and Zen click-through screen dim overlay.
+
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{
+    GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows_core::PCWSTR;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemPulse {
+    pub cpu_percent: u8,
+    pub ram_percent: u8,
+    pub battery_percent: Option<u8>,
+    pub charging: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ForegroundInfo {
+    pub hwnd: isize,
+    pub process_name: String,
+    pub is_fullscreen: bool,
+}
+
+static PREV_CPU: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+
+fn ft_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+pub fn poll_system_pulse() -> SystemPulse {
+    let mut pulse = SystemPulse::default();
+    unsafe {
+        // CPU
+        let (mut idle, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+            let (i, k, u) = (ft_u64(idle), ft_u64(kernel), ft_u64(user));
+            let mut prev = PREV_CPU.lock().unwrap_or_else(|p| p.into_inner());
+            let di = i.saturating_sub(prev.0);
+            let dk = k.saturating_sub(prev.1);
+            let du = u.saturating_sub(prev.2);
+            let total = dk + du;
+            if total > 0 && prev.1 > 0 {
+                let busy = total.saturating_sub(di);
+                pulse.cpu_percent = ((busy * 100) / total).min(100) as u8;
+            }
+            *prev = (i, k, u);
+        }
+
+        // RAM
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut mem).is_ok() {
+            pulse.ram_percent = mem.dwMemoryLoad.min(100) as u8;
+        }
+
+        // Battery
+        let mut pwr = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut pwr).is_ok() && pwr.BatteryLifePercent <= 100 {
+            pulse.battery_percent = Some(pwr.BatteryLifePercent);
+            pulse.charging = pwr.ACLineStatus == 1;
+        }
+    }
+    pulse
+}
+
+/// Checks the foreground window and detects whether a fullscreen app or game is active.
+pub fn poll_foreground(ignore_hwnd: isize) -> ForegroundInfo {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg.0 as isize == ignore_hwnd {
+            return ForegroundInfo::default();
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let mut proc_name = String::new();
+        if pid != 0
+            && let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+        {
+            let mut buf = [0u16; 260];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_WIN32,
+                windows_core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+                && len > 0
+            {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                proc_name = Path::new(&full)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or(full);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
+
+        let mut win_rect = RECT::default();
+        let mut is_fullscreen = false;
+        if GetWindowRect(fg, &mut win_rect).is_ok()
+            && !proc_name.eq_ignore_ascii_case("explorer")
+            && !proc_name.eq_ignore_ascii_case("SearchHost")
+        {
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let m = mi.rcMonitor;
+                is_fullscreen = win_rect.left <= m.left
+                    && win_rect.top <= m.top
+                    && win_rect.right >= m.right
+                    && win_rect.bottom >= m.bottom;
+            }
+        }
+
+        ForegroundInfo {
+            hwnd: fg.0 as isize,
+            process_name: proc_name,
+            is_fullscreen,
+        }
+    }
+}
+
+/// Opens a file, folder, or URL with the default Windows shell handler.
+pub fn shell_open(target: &str) {
+    let w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(None, None, PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Click-through Zen dim overlay covering the primary monitor when Zen mode is active.
+pub struct ZenDimOverlay {
+    hwnd: isize,
+}
+
+impl Default for ZenDimOverlay {
+    fn default() -> Self {
+        Self { hwnd: 0 }
+    }
+}
+
+impl ZenDimOverlay {
+    pub fn set_active(&mut self, active: bool) {
+        if active {
+            if self.hwnd == 0 {
+                self.create();
+            }
+            if self.hwnd != 0 {
+                unsafe {
+                    let _ = ShowWindow(HWND(self.hwnd as *mut _), SW_SHOWNOACTIVATE);
+                }
+            }
+        } else if self.hwnd != 0 {
+            unsafe {
+                let _ = ShowWindow(HWND(self.hwnd as *mut _), SW_HIDE);
+            }
+        }
+    }
+
+    fn create(&mut self) {
+        unsafe {
+            let class: Vec<u16> = "Static\0".encode_utf16().collect();
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if let Ok(hwnd) = CreateWindowExW(
+                ex,
+                PCWSTR(class.as_ptr()),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1920,
+                1080,
+                None,
+                None,
+                None,
+                None,
+            ) {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 115, LWA_ALPHA);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    3840,
+                    2160,
+                    SWP_NOACTIVATE,
+                );
+                self.hwnd = hwnd.0 as isize;
+            }
+        }
+    }
+}
+
+impl Drop for ZenDimOverlay {
+    fn drop(&mut self) {
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = DestroyWindow(HWND(self.hwnd as *mut _));
+            }
+        }
+    }
+}
