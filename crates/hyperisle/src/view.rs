@@ -23,7 +23,7 @@ use hi_glass::{GlassOptions, GlassState, LookParams, Shadow, island_win};
 use hi_win::media::MediaAction;
 
 use crate::state::{BgUpdate, IslandRuntime, WidgetTab};
-use crate::theme::{FONT_UI, GlassPalette};
+use crate::theme::GlassPalette;
 
 /// Outer transparent GPUI window dimensions (centered at top of primary monitor).
 pub const WINDOW_W: f32 = 480.0;
@@ -1951,7 +1951,8 @@ impl IslandView {
 impl Render for IslandView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = self.effective_dark();
-        let p = GlassPalette::for_mode(dark);
+        let p = GlassPalette::from_settings(dark, &self.rt.settings);
+        let font = self.rt.settings.effective_font().to_string();
         let glass_live = self.rt.settings.glass_enabled && hi_glass::state(self.hwnd) == GlassState::Running;
         // Completely clear over live HyperGlass so the D3D11 concave-ear liquid glass IS the shape
         let bg: Hsla = if glass_live { rgba(0x00000000).into() } else { p.surface_fallback };
@@ -1978,7 +1979,7 @@ impl Render for IslandView {
         div()
             .w(px(WINDOW_W))
             .h(px(WINDOW_H))
-            .font_family(FONT_UI)
+            .font_family(font)
             .flex()
             .flex_col()
             .items_center()

@@ -1,6 +1,6 @@
-//! Native Windows 11 Settings window for HyperIsle.
-//! Matches Rustyfiles' neutral Fluent palette, Segoe UI Variable typography,
-//! Segoe Fluent Icons, grouped hairline lists, native switches, and slim sliders.
+//! HyperIsle Settings window — built with live HyperGlass and Rustyfiles' exact
+//! Liquid Glass controls (capsule sliders, capsule switches, translucent sidebar pill,
+//! frameless titlebar, and live theme + font sync).
 
 use std::path::PathBuf;
 
@@ -9,9 +9,12 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hi_core::settings::{IslandShape, PluginEntry, Settings};
-use hi_glass::LookParams;
+use hi_glass::{GlassOptions, GlassState, LookParams, island_win};
 
-use crate::theme::{FONT_DISPLAY, FONT_UI, GlassPalette};
+use crate::theme::GlassPalette;
+
+const WIN_W: f32 = 720.0;
+const WIN_H: f32 = 540.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
@@ -49,27 +52,62 @@ impl SettingsPage {
 }
 
 pub struct SettingsView {
+    hwnd: isize,
     data_dir: PathBuf,
     settings: Settings,
     page: SettingsPage,
     island_entity: WeakEntity<crate::view::IslandView>,
     dragging_slider: Option<&'static str>,
     status_note: Option<String>,
+    glass_attached: bool,
 }
 
 impl SettingsView {
     pub fn new(
+        hwnd: isize,
         data_dir: PathBuf,
         settings: Settings,
         island_entity: WeakEntity<crate::view::IslandView>,
     ) -> Self {
-        Self {
+        let mut view = Self {
+            hwnd,
             data_dir,
             settings,
             page: SettingsPage::Appearance,
             island_entity,
             dragging_slider: None,
             status_note: None,
+            glass_attached: false,
+        };
+        view.attach_or_update_glass();
+        view
+    }
+
+    fn attach_or_update_glass(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let scale = island_win::dpi_scale(self.hwnd);
+        let opts = GlassOptions {
+            dark: self.settings.dark_mode,
+            scale,
+            radius_css: 10.0,
+            shape: [0.0, 0.0, WIN_W * scale, WIN_H * scale],
+            notch_factor: 0.0,
+            opacity: 1.0,
+            shadow: None,
+        };
+        if !self.glass_attached {
+            hi_glass::set_look(LookParams {
+                frost: self.settings.frost,
+                tint: self.settings.tint,
+                refraction: self.settings.refraction,
+                saturation: self.settings.saturation,
+            });
+            hi_glass::attach(self.hwnd, opts);
+            self.glass_attached = true;
+        } else {
+            hi_glass::set_options(self.hwnd, opts);
         }
     }
 
@@ -81,6 +119,7 @@ impl SettingsView {
             refraction: self.settings.refraction,
             saturation: self.settings.saturation,
         });
+        self.attach_or_update_glass();
         let updated = self.settings.clone();
         let _ = self.island_entity.update(cx, |island, cx| {
             island.apply_external_settings(updated, cx);
@@ -113,6 +152,7 @@ impl SettingsView {
         self.commit(cx);
     }
 
+    /// Rustyfiles Liquid Glass slider: 4px accent-filled track + 22x14px pure white capsule thumb.
     fn slider_row(
         &self,
         key: &'static str,
@@ -124,19 +164,22 @@ impl SettingsView {
     ) -> AnyElement {
         let clamped = value.clamp(0.0, 1.0);
         let pct = (clamped * 100.0).round() as u32;
-        let thumb_left = (clamped * 234.0).clamp(0.0, 234.0);
+        let track_w = 248.0f32;
+        let thumb_w = 22.0f32;
+        let thumb_left = (clamped * (track_w - thumb_w)).clamp(0.0, track_w - thumb_w);
+        let fill_w = thumb_left + thumb_w * 0.5;
 
         div()
             .flex()
             .items_center()
             .justify_between()
             .gap_4()
-            .h(px(46.0))
+            .h(px(48.0))
             .px_4()
             .when(divider, |el| el.border_t_1().border_color(p.hairline))
             .child(
                 div()
-                    .w(px(124.0))
+                    .w(px(128.0))
                     .flex_shrink_0()
                     .text_size(px(13.0))
                     .text_color(p.ink)
@@ -146,7 +189,7 @@ impl SettingsView {
                 div()
                     .id(SharedString::from(format!("sl-{key}")))
                     .relative()
-                    .w(px(248.0))
+                    .w(px(track_w))
                     .h(px(24.0))
                     .flex()
                     .items_center()
@@ -175,7 +218,7 @@ impl SettingsView {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(relative(clamped))
+                                    .w(px(fill_w))
                                     .rounded_full()
                                     .bg(p.accent),
                             ),
@@ -185,22 +228,21 @@ impl SettingsView {
                             .absolute()
                             .left(px(thumb_left))
                             .top(px(5.0))
-                            .size(px(14.0))
+                            .w(px(thumb_w))
+                            .h(px(14.0))
                             .rounded_full()
-                            .bg(p.accent)
-                            .border_2()
-                            .border_color(p.window_bg),
+                            .bg(rgba(0xFFFFFFFF)),
                     ),
             )
             .child(
                 div()
-                    .w(px(38.0))
+                    .w(px(36.0))
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .text_color(p.ink_secondary)
-                    .child(format!("{pct}%")),
+                    .child(format!("{pct}")),
             )
             .into_any_element()
     }
@@ -220,7 +262,7 @@ impl SettingsView {
             .items_center()
             .justify_between()
             .gap_4()
-            .h(px(46.0))
+            .h(px(48.0))
             .px_4()
             .when(divider, |el| el.border_t_1().border_color(p.hairline))
             .child(
@@ -231,7 +273,7 @@ impl SettingsView {
                     .text_color(p.ink)
                     .child(label),
             )
-            .child(fluent_switch(id, on, p, cx.listener(on_press)))
+            .child(liquid_switch(id, on, p, cx.listener(on_press)))
             .into_any_element()
     }
 
@@ -240,7 +282,7 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3p5()
             .child(
                 group_box(p)
                     .child(
@@ -257,7 +299,7 @@ impl SettingsView {
                                     .items_center()
                                     .gap_1()
                                     .p(px(3.0))
-                                    .rounded(px(8.0))
+                                    .rounded_full()
                                     .bg(p.track_bg)
                                     .child(segment_btn(
                                         "sh-float",
@@ -284,8 +326,8 @@ impl SettingsView {
                     .child(self.slider_row("opacity", "Opacity", s.opacity, true, p, cx))
                     .child(self.slider_row("frost", "Frost", s.frost, true, p, cx))
                     .child(self.slider_row("tint", "Tint", s.tint, true, p, cx))
-                    .child(self.slider_row("refraction", "Refraction", s.refraction, true, p, cx))
-                    .child(self.slider_row("saturation", "Saturation", s.saturation, true, p, cx)),
+                    .child(self.slider_row("refraction", "Edge refraction", s.refraction, true, p, cx))
+                    .child(self.slider_row("saturation", "Colour saturation", s.saturation, true, p, cx)),
             )
             .child(
                 group_box(p)
@@ -306,7 +348,7 @@ impl SettingsView {
                     ))
                     .child(self.switch_row(
                         "st-adapt",
-                        "Adaptive Text",
+                        "Adaptive text",
                         s.adaptive_tone,
                         true,
                         p,
@@ -336,43 +378,36 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3p5()
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_wrap()
                     .gap_2()
-                    .child(section_label("Built-in", p))
-                    .child(
+                    .children(builtins.into_iter().map(|(key, label)| {
+                        let on = self.settings.is_widget_enabled(key);
                         div()
+                            .w(px(230.0))
+                            .h(px(40.0))
+                            .px_3p5()
+                            .rounded(px(10.0))
+                            .bg(p.lens_fill)
+                            .border_1()
+                            .border_color(p.hairline)
                             .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(builtins.into_iter().map(|(key, label)| {
-                                let on = self.settings.is_widget_enabled(key);
-                                div()
-                                    .w(px(236.0))
-                                    .h(px(40.0))
-                                    .px_3p5()
-                                    .rounded(px(8.0))
-                                    .bg(p.lens_fill)
-                                    .border_1()
-                                    .border_color(p.hairline)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(13.0)).text_color(p.ink).child(label))
-                                    .child(fluent_switch(
-                                        SharedString::from(format!("wg-{key}")),
-                                        on,
-                                        p,
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.settings.toggle_widget(key);
-                                            v.commit(cx);
-                                        }),
-                                    ))
-                            })),
-                    ),
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(12.5)).text_color(p.ink).child(label))
+                            .child(liquid_switch(
+                                SharedString::from(format!("wg-{key}")),
+                                on,
+                                p,
+                                cx.listener(move |v, _, _, cx| {
+                                    v.settings.toggle_widget(key);
+                                    v.commit(cx);
+                                }),
+                            ))
+                    })),
             )
             .child(
                 div()
@@ -384,7 +419,7 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(section_label("Plugins", p))
+                            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Plugins"))
                             .child(
                                 div()
                                     .flex()
@@ -433,7 +468,7 @@ impl SettingsView {
                         group_box(p)
                             .child(
                                 div()
-                                    .h(px(46.0))
+                                    .h(px(44.0))
                                     .px_4()
                                     .flex()
                                     .items_center()
@@ -453,14 +488,14 @@ impl SettingsView {
                                     .items_center()
                                     .justify_between()
                                     .gap_3()
-                                    .h(px(46.0))
+                                    .h(px(44.0))
                                     .px_4()
                                     .when(i > 0, |el| el.border_t_1().border_color(p.hairline))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(13.0))
+                                            .text_size(px(12.5))
                                             .text_color(p.ink)
                                             .child(pl.name),
                                     )
@@ -520,7 +555,7 @@ impl SettingsView {
             ))
             .child(self.switch_row(
                 "bh-fs",
-                "Hide in Fullscreen",
+                "Hide in fullscreen",
                 s.tuck_in_fullscreen,
                 true,
                 p,
@@ -532,7 +567,7 @@ impl SettingsView {
             ))
             .child(self.switch_row(
                 "bh-drag",
-                "Drag to Reshape",
+                "Drag to reshape",
                 s.allow_drag_reshape,
                 true,
                 p,
@@ -605,7 +640,12 @@ $sw.Flush(); $pipe.Dispose()
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = GlassPalette::for_mode(self.settings.dark_mode);
+        let p = GlassPalette::from_settings(self.settings.dark_mode, &self.settings);
+        let font = self.settings.effective_font().to_string();
+        let glass_live = hi_glass::state(self.hwnd) == GlassState::Running;
+        let root_bg: Hsla = if glass_live { rgba(0x00000000).into() } else { p.window_bg };
+        let content_bg: Hsla = if glass_live { p.content_wash } else { p.window_bg };
+
         let content = match self.page {
             SettingsPage::Appearance => self.render_appearance(&p, cx),
             SettingsPage::Widgets => self.render_widgets(&p, cx),
@@ -617,67 +657,57 @@ impl Render for SettingsView {
             .flex()
             .w_full()
             .h_full()
-            .font_family(FONT_UI)
-            .bg(p.window_bg)
+            .font_family(font)
+            .bg(root_bg)
             .text_color(p.ink)
             .child(
-                // Left navigation rail (Windows 11 Fluent)
+                // Translucent HyperGlass sidebar matching Rustyfiles
                 div()
-                    .w(px(184.0))
+                    .w(px(192.0))
                     .h_full()
                     .bg(p.sidebar_bg)
-                    .px_2p5()
-                    .py_4()
+                    .px_3()
+                    .py_5()
                     .border_r_1()
                     .border_color(p.hairline)
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_1p5()
                     .child(
                         div()
                             .px_3()
                             .pb_3()
-                            .font_family(FONT_DISPLAY)
-                            .text_size(px(15.0))
+                            .text_size(px(17.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.ink)
-                            .child("HyperIsle"),
+                            .child("Settings"),
                     )
                     .children(SettingsPage::ALL.iter().copied().map(|pg| {
                         let sel = pg == self.page;
                         div()
                             .id(SharedString::from(format!("sp-{}", pg.label())))
-                            .relative()
                             .flex()
                             .items_center()
                             .gap_2p5()
                             .h(px(34.0))
-                            .px_3()
-                            .rounded(px(6.0))
-                            .bg(if sel { p.lens_fill } else { rgba(0x00000000).into() })
-                            .hover(|s| s.bg(p.lens_hover))
+                            .px_3p5()
+                            .rounded_full()
+                            .when(sel, |el| {
+                                el.bg(p.lens_hover)
+                                    .border_1()
+                                    .border_color(p.lens_border)
+                            })
+                            .when(!sel, |el| el.hover(|s| s.bg(p.lens_fill)))
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
                                 v.page = pg;
                                 v.status_note = None;
                                 cx.notify();
                             }))
-                            .when(sel, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(0.0))
-                                        .top(px(9.0))
-                                        .w(px(3.0))
-                                        .h(px(16.0))
-                                        .rounded_full()
-                                        .bg(p.accent),
-                                )
-                            })
                             .child(
                                 Icon::new(pg.icon())
                                     .size(px(15.0))
-                                    .text_color(if sel { p.ink } else { p.ink_secondary }),
+                                    .text_color(if sel { p.accent } else { p.ink_secondary }),
                             )
                             .child(
                                 div()
@@ -689,23 +719,48 @@ impl Render for SettingsView {
                     })),
             )
             .child(
-                // Main content column
+                // Translucent content surface over live HyperGlass
                 div()
                     .flex_1()
                     .h_full()
+                    .bg(content_bg)
                     .px_6()
-                    .py_5()
+                    .py_4()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3p5()
                     .overflow_hidden()
                     .child(
                         div()
-                            .font_family(FONT_DISPLAY)
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
-                            .child(self.page.label()),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child(self.page.label()),
+                            )
+                            .child(
+                                div()
+                                    .id("st-close")
+                                    .size(px(28.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(p.lens_hover))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|v, _, window, _| {
+                                        if v.glass_attached {
+                                            hi_glass::detach(v.hwnd);
+                                            v.glass_attached = false;
+                                        }
+                                        window.remove_window();
+                                    }))
+                                    .child(Icon::new(L::X).size(px(14.0)).text_color(p.ink_secondary)),
+                            ),
                     )
                     .child(content)
                     .when_some(self.status_note.clone(), |el, note| {
@@ -718,7 +773,7 @@ impl Render for SettingsView {
 fn group_box(p: &GlassPalette) -> Div {
     div()
         .w_full()
-        .rounded(px(8.0))
+        .rounded(px(12.0))
         .bg(p.lens_fill)
         .border_1()
         .border_color(p.hairline)
@@ -727,37 +782,33 @@ fn group_box(p: &GlassPalette) -> Div {
         .flex_col()
 }
 
-fn section_label(text: &'static str, p: &GlassPalette) -> AnyElement {
-    div()
-        .text_size(px(12.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.ink_secondary)
-        .child(text)
-        .into_any_element()
-}
-
-fn fluent_switch(
+/// Rustyfiles Liquid Glass switch: 46x20px accent track + 26x18px pure white capsule thumb.
+fn liquid_switch(
     id: impl Into<ElementId>,
     on: bool,
     p: &GlassPalette,
     on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let knob = if on { p.accent_text } else { p.ink_secondary };
     div()
         .id(id)
         .flex_shrink_0()
-        .w(px(38.0))
+        .w(px(46.0))
         .h(px(20.0))
-        .px(px(3.0))
+        .px(px(1.5))
         .rounded_full()
         .flex()
         .items_center()
-        .border_1()
         .cursor_pointer()
-        .when(on, |d| d.bg(p.accent).border_color(p.accent).justify_end())
-        .when(!on, |d| d.border_color(p.ink_muted).hover(|s| s.bg(p.lens_hover)))
+        .when(on, |d| d.bg(p.accent).justify_end())
+        .when(!on, |d| d.bg(p.track_bg).hover(|s| s.bg(p.lens_hover)))
         .on_mouse_down(MouseButton::Left, on_press)
-        .child(div().size(px(12.0)).rounded_full().bg(knob))
+        .child(
+            div()
+                .w(px(25.0))
+                .h(px(17.0))
+                .rounded_full()
+                .bg(rgba(0xFFFFFFFF)),
+        )
         .into_any_element()
 }
 
@@ -771,8 +822,8 @@ fn segment_btn(
     div()
         .id(id)
         .h(px(26.0))
-        .px_3()
-        .rounded(px(6.0))
+        .px_3p5()
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
@@ -798,8 +849,8 @@ fn action_btn(
         .id(id)
         .flex_shrink_0()
         .h(px(28.0))
-        .px_3()
-        .rounded(px(6.0))
+        .px_3p5()
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
@@ -823,33 +874,36 @@ fn action_btn(
 }
 
 fn settings_slider_frac(win_x: f32) -> f32 {
-    // Sidebar 184 + px_6 (24) + px_4 (16) + label 124 + gap_4 (16) = 364px left, 248px track width
-    let left = 364.0f32;
+    // Sidebar 192 + px_6 (24) + px_4 (16) + label 128 + gap_4 (16) = 376px left, 248px track width
+    let left = 376.0f32;
     let width = 248.0f32;
     ((win_x - left) / width).clamp(0.0, 1.0)
 }
 
-/// Opens the native HyperIsle Settings window.
+/// Opens the live HyperGlass HyperIsle Settings window.
 pub fn open_settings_window(
     data_dir: PathBuf,
     settings: Settings,
     island_entity: WeakEntity<crate::view::IslandView>,
     cx: &mut App,
 ) {
-    let bounds = Bounds::centered(None, size(px(712.0), px(540.0)), cx);
+    let bounds = Bounds::centered(None, size(px(WIN_W), px(WIN_H)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
             title: Some("Settings".into()),
+            appears_transparent: true,
             ..Default::default()
         }),
+        window_background: WindowBackgroundAppearance::Transparent,
         focus: true,
         show: true,
         is_resizable: false,
         ..Default::default()
     };
-    match cx.open_window(opts, move |_, cx| {
-        cx.new(|_| SettingsView::new(data_dir, settings, island_entity))
+    match cx.open_window(opts, move |window, cx| {
+        let hwnd = crate::native_hwnd(window);
+        cx.new(|_| SettingsView::new(hwnd, data_dir, settings, island_entity))
     }) {
         Ok(_) => log::info!("HyperIsle Settings window opened"),
         Err(e) => log::error!("HyperIsle Settings window failed: {e:#}"),

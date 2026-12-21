@@ -26,6 +26,16 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::state::{BgUpdate, IslandRuntime};
 use crate::view::{IslandView, WINDOW_H, WINDOW_W};
 
+pub(crate) fn native_hwnd(window: &Window) -> isize {
+    HasWindowHandle::window_handle(window)
+        .ok()
+        .and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
 fn parse_data_dir(args: &[String]) -> PathBuf {
     let mut i = 1;
     while i < args.len() {

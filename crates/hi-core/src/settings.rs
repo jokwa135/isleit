@@ -91,6 +91,30 @@ pub struct Settings {
     pub max_clipboard_items: usize,
     pub max_inbox_items: usize,
     pub show_system_pulse: bool,
+
+    // Synced live from Rustyfiles (not persisted into HyperIsle's settings.json)
+    #[serde(skip)]
+    pub synced_font: Option<String>,
+    #[serde(skip)]
+    pub synced_theme: Option<SyncedTheme>,
+}
+
+/// Theme colors mirrored live from Rustyfiles' active `theme.toml` (e.g. `rafo-ember`).
+#[derive(Clone, Debug, Default)]
+pub struct SyncedTheme {
+    pub window_bg: Option<u32>,
+    pub sidebar_bg: Option<u32>,
+    pub content_bg: Option<u32>,
+    pub tile_bg: Option<u32>,
+    pub tile_hover: Option<u32>,
+    pub border: Option<u32>,
+    pub divider: Option<u32>,
+    pub text: Option<u32>,
+    pub text_secondary: Option<u32>,
+    pub text_tertiary: Option<u32>,
+    pub accent: Option<u32>,
+    pub accent_text: Option<u32>,
+    pub danger: Option<u32>,
 }
 
 impl Default for Settings {
@@ -159,6 +183,8 @@ impl Default for Settings {
             max_clipboard_items: 120,
             max_inbox_items: 150,
             show_system_pulse: true,
+            synced_font: None,
+            synced_theme: None,
         }
     }
 }
@@ -218,12 +244,20 @@ impl Settings {
         }
     }
 
+    pub fn effective_font(&self) -> &str {
+        self.synced_font
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Segoe UI Variable Text")
+    }
+
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("settings.json");
         let mut s: Self = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        s.apply_rustyfiles_theme_and_font();
         if s.sync_rustyfiles_glass {
             s.apply_rustyfiles_glass_sync();
         }
@@ -240,49 +274,185 @@ impl Settings {
         std::fs::rename(tmp, path)
     }
 
-    /// Reads Rustyfiles' `settings.json` if present and mirrors its HyperGlass look values.
-    pub fn apply_rustyfiles_glass_sync(&mut self) -> bool {
+    /// Reads Rustyfiles' `settings.toml` and active `theme.toml` to mirror font and palette colors.
+    pub fn apply_rustyfiles_theme_and_font(&mut self) -> bool {
         let Some(rf_dir) = rustyfiles_config_dir() else {
             return false;
         };
-        let path = rf_dir.join("settings.json");
-        let Ok(bytes) = std::fs::read(path) else {
-            return false;
-        };
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let toml_path = rf_dir.join("settings.toml");
+        let Ok(text) = std::fs::read_to_string(&toml_path) else {
             return false;
         };
         let mut changed = false;
-        if let Some(f) = v.get("hg_frost").and_then(|x| x.as_f64()) {
-            self.frost = (f as f32 / 100.0).clamp(0.0, 1.0);
-            changed = true;
+        let mut theme_folder = String::new();
+        let mut accent_override: Option<u32> = None;
+
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let Some((k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = raw_v.trim().trim_matches('"').trim_matches('\'');
+            match k {
+                "font" if !v.is_empty() => {
+                    if self.synced_font.as_deref() != Some(v) {
+                        self.synced_font = Some(v.to_string());
+                        changed = true;
+                    }
+                }
+                "theme" => {
+                    let dark = !v.eq_ignore_ascii_case("light");
+                    if self.dark_mode != dark {
+                        self.dark_mode = dark;
+                        changed = true;
+                    }
+                }
+                "theme_folder" if !v.is_empty() => {
+                    theme_folder = v.to_string();
+                }
+                "accent_color" if !v.is_empty() => {
+                    accent_override = parse_rgba_hex(v);
+                }
+                _ => {}
+            }
         }
-        if let Some(t) = v.get("hg_tint").and_then(|x| x.as_f64()) {
-            self.tint = (t as f32 / 100.0).clamp(0.0, 1.0);
-            changed = true;
-        }
-        if let Some(r) = v.get("hg_refraction").and_then(|x| x.as_f64()) {
-            self.refraction = (r as f32 / 100.0).clamp(0.0, 1.0);
-            changed = true;
-        }
-        if let Some(s) = v.get("hg_saturation").and_then(|x| x.as_f64()) {
-            self.saturation = (s as f32 / 100.0).clamp(0.0, 1.0);
-            changed = true;
-        }
-        if let Some(op) = v.get("dock_opacity").and_then(|x| x.as_f64()) {
-            self.opacity = (op as f32 / 100.0).clamp(0.0, 1.0);
-            changed = true;
-        }
-        if let Some(at) = v.get("dock_adaptive_tone").and_then(|x| x.as_bool()) {
-            self.adaptive_tone = at;
-            changed = true;
-        }
-        if let Some(theme) = v.get("theme").and_then(|x| x.as_str()) {
-            self.dark_mode = !theme.eq_ignore_ascii_case("light");
+
+        if !theme_folder.is_empty() {
+            let tpath = rf_dir.join("themes").join(&theme_folder).join("theme.toml");
+            if let Ok(ttext) = std::fs::read_to_string(tpath) {
+                let mut st = parse_theme_toml(&ttext, self.dark_mode);
+                if accent_override.is_some() {
+                    st.accent = accent_override;
+                }
+                self.synced_theme = Some(st);
+                changed = true;
+            }
+        } else if let Some(ac) = accent_override {
+            let st = self.synced_theme.get_or_insert_with(SyncedTheme::default);
+            st.accent = Some(ac);
             changed = true;
         }
         changed
     }
+
+    /// Reads Rustyfiles' `settings.toml` if present and mirrors its HyperGlass look values.
+    pub fn apply_rustyfiles_glass_sync(&mut self) -> bool {
+        let mut changed = self.apply_rustyfiles_theme_and_font();
+        let Some(rf_dir) = rustyfiles_config_dir() else {
+            return changed;
+        };
+        let toml_path = rf_dir.join("settings.toml");
+        let Ok(text) = std::fs::read_to_string(&toml_path) else {
+            return changed;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let Some((k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = raw_v.trim();
+            match k {
+                "hg_frost" => {
+                    if let Ok(n) = v.parse::<f32>() {
+                        let next = (n / 100.0).clamp(0.0, 1.0);
+                        if (self.frost - next).abs() > 0.001 {
+                            self.frost = next;
+                            changed = true;
+                        }
+                    }
+                }
+                "hg_tint" => {
+                    if let Ok(n) = v.parse::<f32>() {
+                        let next = (n / 100.0).clamp(0.0, 1.0);
+                        if (self.tint - next).abs() > 0.001 {
+                            self.tint = next;
+                            changed = true;
+                        }
+                    }
+                }
+                "hg_refraction" => {
+                    if let Ok(n) = v.parse::<f32>() {
+                        let next = (n / 100.0).clamp(0.0, 1.0);
+                        if (self.refraction - next).abs() > 0.001 {
+                            self.refraction = next;
+                            changed = true;
+                        }
+                    }
+                }
+                "hg_saturation" => {
+                    if let Ok(n) = v.parse::<f32>() {
+                        let next = (n / 100.0).clamp(0.0, 1.0);
+                        if (self.saturation - next).abs() > 0.001 {
+                            self.saturation = next;
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+}
+
+fn parse_rgba_hex(s: &str) -> Option<u32> {
+    let hex = s.trim().trim_start_matches('#');
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok().map(|rgb| (rgb << 8) | 0xFF),
+        8 => u32::from_str_radix(hex, 16).ok(),
+        _ => None,
+    }
+}
+
+fn parse_theme_toml(text: &str, dark: bool) -> SyncedTheme {
+    let want = if dark { "[dark]" } else { "[light]" };
+    let mut in_section = false;
+    let mut out = SyncedTheme::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_section = line.eq_ignore_ascii_case(want);
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, raw_v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = raw_v.trim().trim_matches('"').trim_matches('\'');
+        let Some(c) = parse_rgba_hex(v) else {
+            continue;
+        };
+        match k.trim() {
+            "window_bg" => out.window_bg = Some(c),
+            "sidebar_bg" => out.sidebar_bg = Some(c),
+            "content_bg" => out.content_bg = Some(c),
+            "tile_bg" => out.tile_bg = Some(c),
+            "tile_hover" => out.tile_hover = Some(c),
+            "border" => out.border = Some(c),
+            "divider" => out.divider = Some(c),
+            "text" => out.text = Some(c),
+            "text_secondary" => out.text_secondary = Some(c),
+            "text_tertiary" => out.text_tertiary = Some(c),
+            "accent" => out.accent = Some(c),
+            "accent_text" => out.accent_text = Some(c),
+            "danger" => out.danger = Some(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
