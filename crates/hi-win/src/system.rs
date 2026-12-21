@@ -160,6 +160,65 @@ pub fn poll_foreground(ignore_hwnd: isize) -> ForegroundInfo {
     }
 }
 
+/// Opens the native Windows full-spectrum color picker dialog (`ChooseColorW`)
+/// initialized with `initial_hex` (`#RRGGBB`), returning the chosen `#RRGGBB` if accepted.
+pub fn pick_color_dialog(owner_hwnd: isize, initial_hex: &str) -> Option<String> {
+    #[repr(C)]
+    struct ChooseColorW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        rgb_result: u32,
+        lp_cust_colors: *mut u32,
+        flags: u32,
+        l_cust_data: isize,
+        lpfn_hook: isize,
+        lp_template_name: *const u16,
+    }
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn ChooseColorW(lpcc: *mut ChooseColorW) -> i32;
+    }
+
+    let hex = initial_hex.trim().trim_start_matches('#');
+    let (r, g, b) = if hex.len() >= 6
+        && let Ok(v) = u32::from_str_radix(&hex[..6], 16)
+    {
+        (((v >> 16) & 0xFF), ((v >> 8) & 0xFF), (v & 0xFF))
+    } else {
+        (0xD3, 0x64, 0x68)
+    };
+    // Win32 COLORREF is 0x00BBGGRR
+    let init_ref = (b << 16) | (g << 8) | r;
+    let mut cust = [0x00FFFFFFu32; 16];
+    cust[0] = init_ref;
+
+    const CC_RGBINIT: u32 = 0x0000_0001;
+    const CC_FULLOPEN: u32 = 0x0000_0002;
+    const CC_ANYCOLOR: u32 = 0x0000_0100;
+
+    let mut cc = ChooseColorW {
+        l_struct_size: std::mem::size_of::<ChooseColorW>() as u32,
+        hwnd_owner: owner_hwnd,
+        h_instance: 0,
+        rgb_result: init_ref,
+        lp_cust_colors: cust.as_mut_ptr(),
+        flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+    };
+    let ok = unsafe { ChooseColorW(&mut cc) };
+    if ok != 0 {
+        let nr = cc.rgb_result & 0xFF;
+        let ng = (cc.rgb_result >> 8) & 0xFF;
+        let nb = (cc.rgb_result >> 16) & 0xFF;
+        Some(format!("#{nr:02X}{ng:02X}{nb:02X}"))
+    } else {
+        None
+    }
+}
+
 /// Opens a file, folder, or URL with the default Windows shell handler.
 pub fn shell_open(target: &str) {
     let w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();

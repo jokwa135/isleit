@@ -1110,27 +1110,28 @@ impl IslandView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.ink)
-                                            .child(if m.active {
-                                                truncate(&m.title, 28)
-                                            } else {
-                                                "Not Playing".into()
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.ink_secondary)
-                                            .child(if m.active {
-                                                truncate(&m.artist, 30)
-                                            } else {
-                                                "Waiting for media".into()
-                                            }),
-                                    ),
+                                    .child(self.glow_label(
+                                        if m.active {
+                                            truncate(&m.title, 28)
+                                        } else {
+                                            "Not Playing".into()
+                                        },
+                                        14.0,
+                                        FontWeight::SEMIBOLD,
+                                        p.ink,
+                                        p,
+                                    ))
+                                    .child(self.glow_label(
+                                        if m.active {
+                                            truncate(&m.artist, 30)
+                                        } else {
+                                            "Waiting for media".into()
+                                        },
+                                        12.0,
+                                        FontWeight::NORMAL,
+                                        p.ink_secondary,
+                                        p,
+                                    )),
                             ),
                     )
                     .when(m.active && m.playing, |el| el.child(self.audio_meter(p, 7))),
@@ -1172,12 +1173,13 @@ impl IslandView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.ink_muted)
-                                    .child(fmt_mmss(m.position_secs as u32)),
-                            )
+                            .child(self.glow_label(
+                                fmt_mmss(m.position_secs as u32),
+                                12.0,
+                                FontWeight::NORMAL,
+                                p.ink_muted,
+                                p,
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -1203,12 +1205,13 @@ impl IslandView {
                                         std::thread::spawn(|| hi_win::media::send_media_action(MediaAction::Next));
                                     }))),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.ink_muted)
-                                    .child(fmt_mmss(m.duration_secs as u32)),
-                            ),
+                            .child(self.glow_label(
+                                fmt_mmss(m.duration_secs as u32),
+                                12.0,
+                                FontWeight::NORMAL,
+                                p.ink_muted,
+                                p,
+                            )),
                     ),
             )
             .into_any_element()
@@ -1237,14 +1240,20 @@ impl IslandView {
                         div()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .text_3xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.ink)
-                                    .child(f.formatted_remaining()),
-                            )
-                            .child(div().text_xs().text_color(p.ink_secondary).child(subtitle)),
+                            .child(self.glow_label(
+                                f.formatted_remaining(),
+                                30.0,
+                                FontWeight::BOLD,
+                                p.ink,
+                                p,
+                            ))
+                            .child(self.glow_label(
+                                subtitle,
+                                12.0,
+                                FontWeight::NORMAL,
+                                p.ink_secondary,
+                                p,
+                            )),
                     )
                     .child(
                         div()
@@ -1426,9 +1435,13 @@ impl IslandView {
                             .child(
                                 div()
                                     .w(px(96.0))
-                                    .text_xs()
-                                    .text_color(p.ink_secondary)
-                                    .child(truncate(&s.name, 14)),
+                                    .child(self.glow_label(
+                                        truncate(&s.name, 14),
+                                        12.0,
+                                        FontWeight::NORMAL,
+                                        p.ink_secondary,
+                                        p,
+                                    )),
                             )
                             .child(
                                 div()
@@ -1476,9 +1489,13 @@ impl IslandView {
                             .child(
                                 div()
                                     .w(px(32.0))
-                                    .text_xs()
-                                    .text_color(p.ink_muted)
-                                    .child(format!("{}%", (vol * 100.0).round() as u32)),
+                                    .child(self.glow_label(
+                                        format!("{}%", (vol * 100.0).round() as u32),
+                                        12.0,
+                                        FontWeight::NORMAL,
+                                        p.ink_muted,
+                                        p,
+                                    )),
                             )
                     })),
             )
@@ -1540,11 +1557,8 @@ impl IslandView {
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.ink)
-                    .child("Master")
-                    .child(format!("{pct}%")),
+                    .child(self.glow_label("Master", 12.0, FontWeight::SEMIBOLD, p.ink, p))
+                    .child(self.glow_label(format!("{pct}%"), 12.0, FontWeight::SEMIBOLD, p.ink, p)),
             )
             .into_any_element()
     }
@@ -1561,7 +1575,7 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Inbox"))
+                    .child(self.glow_label("Inbox", 12.0, FontWeight::SEMIBOLD, p.ink_secondary, p))
                     .when(!items.is_empty(), |el| {
                         el.child(soft_chip("inb-clr", "Clear", false, p, cx.listener(|v, _, _, cx| {
                             v.rt.inbox.clear();
@@ -1636,7 +1650,7 @@ impl IslandView {
             .flex_col()
             .gap_1p5()
             .h_full()
-            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Clipboard"))
+            .child(self.glow_label("Clipboard", 12.0, FontWeight::SEMIBOLD, p.ink_secondary, p))
             .child(if items.is_empty() {
                 empty_state(L::Clipboard, "Clipboard history is empty", p)
             } else {
@@ -1719,7 +1733,7 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Notes"))
+                    .child(self.glow_label("Notes", 12.0, FontWeight::SEMIBOLD, p.ink_secondary, p))
                     .child(soft_chip("nt-add", "+ From Clipboard", false, p, cx.listener(|v, _, _, cx| {
                         if let Some(hi_win::clipboard::ClipboardPayload::Text(t)) = hi_win::clipboard::read_clipboard() {
                             v.rt.notes.add(t);
@@ -1811,7 +1825,7 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("File Shelf"))
+                    .child(self.glow_label("File Shelf", 12.0, FontWeight::SEMIBOLD, p.ink_secondary, p))
                     .when(!items.is_empty(), |el| {
                         el.child(
                             div()
@@ -1901,7 +1915,7 @@ impl IslandView {
             .flex_col()
             .gap_1p5()
             .h_full()
-            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Agents"))
+            .child(self.glow_label("Agents", 12.0, FontWeight::SEMIBOLD, p.ink_secondary, p))
             .child(if sessions.is_empty() {
                 empty_state(L::Terminal, "No active agent sessions", p)
             } else {
@@ -1981,19 +1995,20 @@ impl IslandView {
                     .flex()
                     .items_baseline()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_3xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.ink)
-                            .child(now_local.format("%H:%M").to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.ink_secondary)
-                            .child(now_local.format("%A, %b %d").to_string()),
-                    ),
+                    .child(self.glow_label(
+                        now_local.format("%H:%M").to_string(),
+                        30.0,
+                        FontWeight::BOLD,
+                        p.ink,
+                        p,
+                    ))
+                    .child(self.glow_label(
+                        now_local.format("%A, %b %d").to_string(),
+                        12.0,
+                        FontWeight::NORMAL,
+                        p.ink_secondary,
+                        p,
+                    )),
             )
             .child(
                 div()
@@ -2023,14 +2038,14 @@ impl IslandView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_xs().text_color(p.ink_muted).child(z.label.clone()))
+                                    .child(self.glow_label(z.label.clone(), 12.0, FontWeight::NORMAL, p.ink_muted, p))
                                     .child(
                                         Icon::new(if is_day { L::Sun } else { L::Moon })
                                             .size(px(11.0))
                                             .text_color(if is_day { p.amber } else { p.accent }),
                                     ),
                             )
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(ztime))
+                            .child(self.glow_label(ztime, 14.0, FontWeight::SEMIBOLD, p.ink, p))
                     })),
             )
             .into_any_element()
@@ -2044,7 +2059,7 @@ impl IslandView {
             .justify_between()
             .h_full()
             .gap_1p5()
-            .child(setting_row(
+            .child(self.setting_row(
                 "Style",
                 p,
                 soft_chip(
@@ -2065,7 +2080,7 @@ impl IslandView {
                     }),
                 ),
             ))
-            .child(setting_row(
+            .child(self.setting_row(
                 "Sync with Rustyfiles",
                 p,
                 soft_chip(
@@ -2083,7 +2098,7 @@ impl IslandView {
                     }),
                 ),
             ))
-            .child(setting_row(
+            .child(self.setting_row(
                 "Hide in Fullscreen",
                 p,
                 soft_chip(
@@ -2098,7 +2113,7 @@ impl IslandView {
                     }),
                 ),
             ))
-            .child(setting_row(
+            .child(self.setting_row(
                 "Settings",
                 p,
                 soft_chip(
@@ -2111,6 +2126,26 @@ impl IslandView {
                     }),
                 ),
             ))
+            .into_any_element()
+    }
+
+    fn setting_row(&self, label: &str, p: &GlassPalette, control: AnyElement) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .h(px(34.0))
+            .px_2p5()
+            .rounded(px(8.0))
+            .bg(p.lens_fill)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.glow_label(label.to_string(), 12.0, FontWeight::NORMAL, p.ink, p)),
+            )
+            .child(div().flex_shrink_0().child(control))
             .into_any_element()
     }
 }
@@ -2327,21 +2362,6 @@ fn empty_state(icon: L, label: &str, p: &GlassPalette) -> AnyElement {
         .gap_2()
         .child(Icon::new(icon).size(px(22.0)).text_color(p.ink_muted))
         .child(div().text_xs().text_color(p.ink_muted).child(label.to_string()))
-        .into_any_element()
-}
-
-fn setting_row(label: &str, p: &GlassPalette, control: AnyElement) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .h(px(34.0))
-        .px_2p5()
-        .rounded(px(8.0))
-        .bg(p.lens_fill)
-        .child(div().flex_1().min_w_0().text_xs().text_color(p.ink).child(label.to_string()))
-        .child(div().flex_shrink_0().child(control))
         .into_any_element()
 }
 

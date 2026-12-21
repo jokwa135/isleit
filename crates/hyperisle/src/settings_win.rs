@@ -404,16 +404,19 @@ impl SettingsView {
         let [sr, sg, sb] = rgb;
         let hue_frac = rgb_to_hue_frac(sr, sg, sb);
         let cur_col: Hsla = rgba(rgb_f32_to_u32(sr, sg, sb)).into();
-        let track_w = 180.0f32;
+        let track_w = 132.0f32;
         let thumb_w = 20.0f32;
         let thumb_left = (hue_frac * (track_w - thumb_w)).clamp(0.0, track_w - thumb_w);
         let is_font = hue_key == "font_hue";
+        let cur_hex_str = current_hex.to_uppercase();
+        let cur_hex_for_dlg = cur_hex_str.clone();
+        let owner_hwnd = self.hwnd;
 
         div()
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap_2p5()
             .h(px(46.0))
             .px_4()
             .border_t_1()
@@ -422,13 +425,13 @@ impl SettingsView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .children(swatches.into_iter().map(|(hex, rgba_u32)| {
                         let active = current_hex.eq_ignore_ascii_case(hex);
                         let hex_s = hex.to_string();
                         div()
                             .id(SharedString::from(format!("{prefix}-{hex}")))
-                            .size(px(20.0))
+                            .size(px(18.0))
                             .rounded_full()
                             .bg(rgba(rgba_u32))
                             .border_2()
@@ -494,6 +497,47 @@ impl SettingsView {
                             .border_2()
                             .border_color(rgba(0xFFFFFFFF)),
                     ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-pick")))
+                    .flex_shrink_0()
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded_full()
+                    .bg(p.lens_fill)
+                    .border_1()
+                    .border_color(p.lens_border)
+                    .hover(|s| s.bg(p.lens_hover))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |_v, _, _, cx| {
+                        let init = cur_hex_for_dlg.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let chosen = cx
+                                .background_executor()
+                                .spawn(async move { hi_win::system::pick_color_dialog(owner_hwnd, &init) })
+                                .await;
+                            if let Some(hex) = chosen {
+                                let _ = weak.update(cx, |v, cx| {
+                                    if is_font {
+                                        v.settings.font_glow_color = hex;
+                                        v.settings.font_glow = true;
+                                    } else {
+                                        v.settings.silhouette_color = hex;
+                                        v.settings.silhouette_enabled = true;
+                                    }
+                                    v.commit(cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    }))
+                    .child(div().size(px(10.0)).rounded_full().bg(cur_col))
+                    .child(div().text_size(px(11.0)).text_color(p.ink).child(cur_hex_str)),
             )
             .into_any_element()
     }
@@ -1093,9 +1137,9 @@ fn settings_slider_frac(win_x: f32) -> f32 {
 }
 
 fn hue_slider_frac(win_x: f32) -> f32 {
-    // Right-aligned 180px track inside 720px window (right margin = 24 + 16 = 40 -> left = 720 - 40 - 180 = 500)
-    let left = 500.0f32;
-    let width = 180.0f32;
+    // Track sits between the 7 swatches and the right-side #RRGGBB picker pill (~90px wide)
+    let left = 446.0f32;
+    let width = 132.0f32;
     ((win_x - left) / width).clamp(0.0, 1.0)
 }
 
