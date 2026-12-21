@@ -1,5 +1,6 @@
-//! Dedicated native HyperIsle Settings window (`680 x 500`).
-//! Opened from the Windows System Tray menu, right-clicking the island pill, or Settings inside the island.
+//! Native Windows 11 Settings window for HyperIsle.
+//! Matches Rustyfiles' neutral Fluent palette, Segoe UI Variable typography,
+//! Segoe Fluent Icons, grouped hairline lists, native switches, and slim sliders.
 
 use std::path::PathBuf;
 
@@ -10,39 +11,39 @@ use gpui_kit::*;
 use hi_core::settings::{IslandShape, PluginEntry, Settings};
 use hi_glass::LookParams;
 
-use crate::theme::GlassPalette;
+use crate::theme::{FONT_DISPLAY, FONT_UI, GlassPalette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
     Appearance,
-    WidgetsAndPlugins,
+    Widgets,
     Behavior,
-    Integrations,
+    Connections,
 }
 
 impl SettingsPage {
     const ALL: &'static [Self] = &[
         Self::Appearance,
-        Self::WidgetsAndPlugins,
+        Self::Widgets,
         Self::Behavior,
-        Self::Integrations,
+        Self::Connections,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance & Glass",
-            Self::WidgetsAndPlugins => "Widgets & Plugins",
+            Self::Appearance => "Appearance",
+            Self::Widgets => "Widgets",
             Self::Behavior => "Behavior",
-            Self::Integrations => "Integrations",
+            Self::Connections => "Connections",
         }
     }
 
     fn icon(self) -> L {
         match self {
-            Self::Appearance => L::Sparkles,
-            Self::WidgetsAndPlugins => L::LayoutGrid,
+            Self::Appearance => L::Palette,
+            Self::Widgets => L::LayoutGrid,
             Self::Behavior => L::SlidersHorizontal,
-            Self::Integrations => L::Terminal,
+            Self::Connections => L::Link,
         }
     }
 }
@@ -117,38 +118,38 @@ impl SettingsView {
         key: &'static str,
         label: &'static str,
         value: f32,
+        divider: bool,
         p: &GlassPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pct = (value * 100.0).round() as u32;
+        let clamped = value.clamp(0.0, 1.0);
+        let pct = (clamped * 100.0).round() as u32;
+        let thumb_left = (clamped * 234.0).clamp(0.0, 234.0);
+
         div()
             .flex()
             .items_center()
             .justify_between()
             .gap_4()
-            .px_3p5()
-            .py_2p5()
-            .rounded(px(12.0))
-            .bg(p.lens_fill)
-            .border_1()
-            .border_color(p.hairline)
+            .h(px(46.0))
+            .px_4()
+            .when(divider, |el| el.border_t_1().border_color(p.hairline))
             .child(
                 div()
-                    .w(px(120.0))
-                    .text_sm()
+                    .w(px(124.0))
+                    .flex_shrink_0()
+                    .text_size(px(13.0))
                     .text_color(p.ink)
                     .child(label),
             )
             .child(
                 div()
                     .id(SharedString::from(format!("sl-{key}")))
-                    .flex_1()
-                    .h(px(22.0))
-                    .rounded_full()
-                    .bg(p.track_bg)
-                    .border_1()
-                    .border_color(p.lens_border)
-                    .overflow_hidden()
+                    .relative()
+                    .w(px(248.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                         v.dragging_slider = Some(key);
@@ -166,29 +167,50 @@ impl SettingsView {
                     }))
                     .child(
                         div()
-                            .h_full()
-                            .w(relative(value.clamp(0.0, 1.0)))
+                            .w_full()
+                            .h(px(4.0))
                             .rounded_full()
-                            .bg(p.accent_soft),
+                            .bg(p.track_bg)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(clamped))
+                                    .rounded_full()
+                                    .bg(p.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(thumb_left))
+                            .top(px(5.0))
+                            .size(px(14.0))
+                            .rounded_full()
+                            .bg(p.accent)
+                            .border_2()
+                            .border_color(p.window_bg),
                     ),
             )
             .child(
                 div()
-                    .w(px(40.0))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(38.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .text_size(px(12.0))
                     .text_color(p.ink_secondary)
                     .child(format!("{pct}%")),
             )
             .into_any_element()
     }
 
-    fn toggle_row(
+    fn switch_row(
         &self,
         id: &'static str,
         label: &'static str,
-        desc: &'static str,
         on: bool,
+        divider: bool,
         p: &GlassPalette,
         on_press: impl Fn(&mut Self, &MouseDownEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -197,40 +219,19 @@ impl SettingsView {
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
-            .px_3p5()
-            .py_2p5()
-            .rounded(px(12.0))
-            .bg(p.lens_fill)
-            .border_1()
-            .border_color(p.hairline)
+            .gap_4()
+            .h(px(46.0))
+            .px_4()
+            .when(divider, |el| el.border_t_1().border_color(p.hairline))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(div().text_sm().text_color(p.ink).child(label))
-                    .child(div().text_xs().text_color(p.ink_muted).child(desc)),
+                    .text_size(px(13.0))
+                    .text_color(p.ink)
+                    .child(label),
             )
-            .child(
-                div()
-                    .id(id)
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .bg(if on { p.accent_soft } else { p.track_bg })
-                    .border_1()
-                    .border_color(if on { p.accent_border } else { p.lens_border })
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if on { p.accent } else { p.ink_secondary })
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, cx.listener(on_press))
-                    .child(if on { "On" } else { "Off" }),
-            )
+            .child(fluent_switch(id, on, p, cx.listener(on_press)))
             .into_any_element()
     }
 
@@ -239,236 +240,276 @@ impl SettingsView {
         div()
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_4()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3p5()
-                    .py_2p5()
-                    .rounded(px(12.0))
-                    .bg(p.lens_fill)
-                    .border_1()
-                    .border_color(p.hairline)
-                    .child(div().text_sm().text_color(p.ink).child("Island Shape"))
+                group_box(p)
                     .child(
                         div()
                             .flex()
-                            .gap_2()
-                            .child(mode_pill(
-                                "sh-float",
-                                "Floating Island",
-                                s.shape == IslandShape::Floating,
-                                p,
-                                cx.listener(|v, _, _, cx| {
-                                    v.settings.shape = IslandShape::Floating;
-                                    v.commit(cx);
-                                }),
-                            ))
-                            .child(mode_pill(
-                                "sh-notch",
-                                "Top Notch",
-                                s.shape == IslandShape::Notch,
-                                p,
-                                cx.listener(|v, _, _, cx| {
-                                    v.settings.shape = IslandShape::Notch;
-                                    v.commit(cx);
-                                }),
-                            )),
-                    ),
+                            .items_center()
+                            .justify_between()
+                            .h(px(48.0))
+                            .px_4()
+                            .child(div().text_size(px(13.0)).text_color(p.ink).child("Style"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p(px(3.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.track_bg)
+                                    .child(segment_btn(
+                                        "sh-float",
+                                        "Floating",
+                                        s.shape == IslandShape::Floating,
+                                        p,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.settings.shape = IslandShape::Floating;
+                                            v.commit(cx);
+                                        }),
+                                    ))
+                                    .child(segment_btn(
+                                        "sh-notch",
+                                        "Notch",
+                                        s.shape == IslandShape::Notch,
+                                        p,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.settings.shape = IslandShape::Notch;
+                                            v.commit(cx);
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(self.slider_row("opacity", "Opacity", s.opacity, true, p, cx))
+                    .child(self.slider_row("frost", "Frost", s.frost, true, p, cx))
+                    .child(self.slider_row("tint", "Tint", s.tint, true, p, cx))
+                    .child(self.slider_row("refraction", "Refraction", s.refraction, true, p, cx))
+                    .child(self.slider_row("saturation", "Saturation", s.saturation, true, p, cx)),
             )
-            .child(self.slider_row("opacity", "Opacity", s.opacity, p, cx))
-            .child(self.slider_row("frost", "Frost Blur", s.frost, p, cx))
-            .child(self.slider_row("tint", "Glass Tint", s.tint, p, cx))
-            .child(self.slider_row("refraction", "Refraction", s.refraction, p, cx))
-            .child(self.slider_row("saturation", "Saturation", s.saturation, p, cx))
-            .child(self.toggle_row(
-                "st-rf-sync",
-                "Sync HyperGlass with Rustyfiles",
-                "Mirror Rustyfiles' frost, tint, refraction, and saturation sliders automatically",
-                s.sync_rustyfiles_glass,
-                p,
-                |v, _, _, cx| {
-                    v.settings.sync_rustyfiles_glass = !v.settings.sync_rustyfiles_glass;
-                    if v.settings.sync_rustyfiles_glass {
-                        v.settings.apply_rustyfiles_glass_sync();
-                    }
-                    v.commit(cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "st-adapt",
-                "Adaptive Text Tone",
-                "Automatically switch light/dark text based on what's behind the glass",
-                s.adaptive_tone,
-                p,
-                |v, _, _, cx| {
-                    v.settings.adaptive_tone = !v.settings.adaptive_tone;
-                    v.commit(cx);
-                },
-                cx,
-            ))
+            .child(
+                group_box(p)
+                    .child(self.switch_row(
+                        "st-rf-sync",
+                        "Sync with Rustyfiles",
+                        s.sync_rustyfiles_glass,
+                        false,
+                        p,
+                        |v, _, _, cx| {
+                            v.settings.sync_rustyfiles_glass = !v.settings.sync_rustyfiles_glass;
+                            if v.settings.sync_rustyfiles_glass {
+                                v.settings.apply_rustyfiles_glass_sync();
+                            }
+                            v.commit(cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.switch_row(
+                        "st-adapt",
+                        "Adaptive Text",
+                        s.adaptive_tone,
+                        true,
+                        p,
+                        |v, _, _, cx| {
+                            v.settings.adaptive_tone = !v.settings.adaptive_tone;
+                            v.commit(cx);
+                        },
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 
-    fn render_widgets_and_plugins(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
-        let builtins = [
+    fn render_widgets(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+        let builtins: [(&str, &str); 9] = [
             ("media", "Now Playing"),
-            ("inbox", "Notification Inbox"),
-            ("focus", "Focus & Zen Noise"),
-            ("clipboard", "Clipboard History"),
-            ("notes", "Quick Notes"),
-            ("mixer", "Volume Mixer"),
+            ("inbox", "Notifications"),
+            ("focus", "Focus"),
+            ("clipboard", "Clipboard"),
+            ("notes", "Notes"),
+            ("mixer", "Volume"),
             ("shelf", "File Shelf"),
-            ("agents", "Coding Agents"),
+            ("agents", "Agents"),
             ("clock", "World Clock"),
         ];
 
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Built-in Widgets (toggle to show or hide in island)"))
+            .gap_4()
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(builtins.into_iter().map(|(key, label)| {
-                        let on = self.settings.is_widget_enabled(key);
-                        mode_pill(
-                            SharedString::from(format!("wg-{key}")),
-                            label,
-                            on,
-                            p,
-                            cx.listener(move |v, _, _, cx| {
-                                v.settings.toggle_widget(key);
-                                v.commit(cx);
-                            }),
-                        )
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_2()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child(format!("Custom Plugins ({})", self.settings.plugins.len())))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(mode_pill("pl-add", "+ Add Plugin", true, p, cx.listener(|v, _, _, cx| {
-                                let dir = v.data_dir.join("plugins");
-                                let _ = std::fs::create_dir_all(&dir);
-                                let idx = v.settings.plugins.len() + 1;
-                                let entry = PluginEntry {
-                                    id: format!("custom-plugin-{idx}"),
-                                    name: format!("Custom Plugin {idx}"),
-                                    description: "Edit this JSON file in the plugins folder to customize command or URL".into(),
-                                    command: "https://github.com/jokwa135/hyperisle".into(),
-                                    enabled: true,
-                                };
-                                let path = dir.join(format!("{}.json", entry.id));
-                                let _ = std::fs::write(&path, serde_json::to_vec_pretty(&entry).unwrap_or_default());
-                                v.settings.plugins.push(entry);
-                                v.status_note = Some(format!("Added plugin manifest at {}", path.display()));
-                                v.commit(cx);
-                            })))
-                            .child(mode_pill("pl-dir", "Open Plugins Folder", false, p, cx.listener(|v, _, _, _| {
-                                let dir = v.data_dir.join("plugins");
-                                let _ = std::fs::create_dir_all(&dir);
-                                hi_win::system::shell_open(&dir.display().to_string());
-                            }))),
-                    ),
-            )
-            .child(if self.settings.plugins.is_empty() {
-                div()
-                    .px_3p5()
-                    .py_3()
-                    .rounded(px(12.0))
-                    .bg(p.lens_fill)
-                    .border_1()
-                    .border_color(p.hairline)
-                    .text_xs()
-                    .text_color(p.ink_muted)
-                    .child("No custom plugins installed yet. Click '+ Add Plugin' or drop JSON plugin manifests into the plugins folder.")
-                    .into_any_element()
-            } else {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
-                    .children(self.settings.plugins.iter().cloned().map(|pl| {
-                        let pid = pl.id.clone();
-                        let pid_rm = pl.id.clone();
-                        let cmd = pl.command.clone();
+                    .gap_2()
+                    .child(section_label("Built-in", p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(builtins.into_iter().map(|(key, label)| {
+                                let on = self.settings.is_widget_enabled(key);
+                                div()
+                                    .w(px(236.0))
+                                    .h(px(40.0))
+                                    .px_3p5()
+                                    .rounded(px(8.0))
+                                    .bg(p.lens_fill)
+                                    .border_1()
+                                    .border_color(p.hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(13.0)).text_color(p.ink).child(label))
+                                    .child(fluent_switch(
+                                        SharedString::from(format!("wg-{key}")),
+                                        on,
+                                        p,
+                                        cx.listener(move |v, _, _, cx| {
+                                            v.settings.toggle_widget(key);
+                                            v.commit(cx);
+                                        }),
+                                    ))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_3()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(10.0))
-                            .bg(p.lens_fill)
-                            .border_1()
-                            .border_color(p.hairline)
+                            .child(section_label("Plugins", p))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(pl.name))
-                                    .child(div().text_xs().text_color(p.ink_muted).child(pl.description)),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .gap_1p5()
-                                    .when(!cmd.is_empty(), |el| {
-                                        el.child(mode_pill(
-                                            SharedString::from(format!("pl-run-{pid}")),
-                                            "Run",
-                                            false,
-                                            p,
-                                            cx.listener(move |_, _, _, _| hi_win::system::shell_open(&cmd)),
-                                        ))
-                                    })
-                                    .child(mode_pill(
-                                        SharedString::from(format!("pl-rm-{pid_rm}")),
-                                        "Remove",
-                                        false,
+                                    .items_center()
+                                    .gap_2()
+                                    .child(action_btn(
+                                        "pl-add",
+                                        "Add Plugin",
+                                        true,
                                         p,
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.settings.plugins.retain(|x| x.id != pid_rm);
-                                            let _ = std::fs::remove_file(v.data_dir.join("plugins").join(format!("{pid_rm}.json")));
+                                        cx.listener(|v, _, _, cx| {
+                                            let dir = v.data_dir.join("plugins");
+                                            let _ = std::fs::create_dir_all(&dir);
+                                            let idx = v.settings.plugins.len() + 1;
+                                            let entry = PluginEntry {
+                                                id: format!("custom-plugin-{idx}"),
+                                                name: format!("Custom Plugin {idx}"),
+                                                description: "Custom command or link".into(),
+                                                command: "https://github.com/jokwa135/hyperisle".into(),
+                                                enabled: true,
+                                            };
+                                            let path = dir.join(format!("{}.json", entry.id));
+                                            let _ = std::fs::write(
+                                                &path,
+                                                serde_json::to_vec_pretty(&entry).unwrap_or_default(),
+                                            );
+                                            v.settings.plugins.push(entry);
+                                            v.status_note = Some(format!("Added Custom Plugin {idx}"));
                                             v.commit(cx);
                                         }),
+                                    ))
+                                    .child(action_btn(
+                                        "pl-dir",
+                                        "Open Folder",
+                                        false,
+                                        p,
+                                        cx.listener(|v, _, _, _| {
+                                            let dir = v.data_dir.join("plugins");
+                                            let _ = std::fs::create_dir_all(&dir);
+                                            hi_win::system::shell_open(&dir.display().to_string());
+                                        }),
                                     )),
+                            ),
+                    )
+                    .child(if self.settings.plugins.is_empty() {
+                        group_box(p)
+                            .child(
+                                div()
+                                    .h(px(46.0))
+                                    .px_4()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .text_color(p.ink_muted)
+                                    .child("No plugins installed."),
                             )
-                    }))
-                    .into_any_element()
-            })
+                            .into_any_element()
+                    } else {
+                        group_box(p)
+                            .children(self.settings.plugins.iter().cloned().enumerate().map(|(i, pl)| {
+                                let pid = pl.id.clone();
+                                let pid_rm = pl.id.clone();
+                                let cmd = pl.command.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .h(px(46.0))
+                                    .px_4()
+                                    .when(i > 0, |el| el.border_t_1().border_color(p.hairline))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(13.0))
+                                            .text_color(p.ink)
+                                            .child(pl.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(!cmd.is_empty(), |el| {
+                                                el.child(action_btn(
+                                                    SharedString::from(format!("pl-run-{pid}")),
+                                                    "Run",
+                                                    false,
+                                                    p,
+                                                    cx.listener(move |_, _, _, _| {
+                                                        hi_win::system::shell_open(&cmd);
+                                                    }),
+                                                ))
+                                            })
+                                            .child(action_btn(
+                                                SharedString::from(format!("pl-rm-{pid_rm}")),
+                                                "Remove",
+                                                false,
+                                                p,
+                                                cx.listener(move |v, _, _, cx| {
+                                                    v.settings.plugins.retain(|x| x.id != pid_rm);
+                                                    let _ = std::fs::remove_file(
+                                                        v.data_dir.join("plugins").join(format!("{pid_rm}.json")),
+                                                    );
+                                                    v.commit(cx);
+                                                }),
+                                            )),
+                                    )
+                            }))
+                            .into_any_element()
+                    }),
+            )
             .into_any_element()
     }
 
     fn render_behavior(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.settings;
-        div()
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(self.toggle_row(
+        group_box(p)
+            .child(self.switch_row(
                 "bh-startup",
                 "Start with Windows",
-                "Launch HyperIsle automatically when you sign in",
                 s.start_with_windows,
+                false,
                 p,
                 |v, _, _, cx| {
                     v.settings.start_with_windows = !v.settings.start_with_windows;
@@ -477,11 +518,11 @@ impl SettingsView {
                 },
                 cx,
             ))
-            .child(self.toggle_row(
+            .child(self.switch_row(
                 "bh-fs",
-                "Auto-Tuck in Fullscreen",
-                "Hide cleanly into a minimal top-edge bump over fullscreen games and videos",
+                "Hide in Fullscreen",
                 s.tuck_in_fullscreen,
+                true,
                 p,
                 |v, _, _, cx| {
                     v.settings.tuck_in_fullscreen = !v.settings.tuck_in_fullscreen;
@@ -489,11 +530,11 @@ impl SettingsView {
                 },
                 cx,
             ))
-            .child(self.toggle_row(
+            .child(self.switch_row(
                 "bh-drag",
-                "Change Shape by Dragging",
-                "Drag the top notch down to detach as a Floating Island, or push up to dock",
+                "Drag to Reshape",
                 s.allow_drag_reshape,
+                true,
                 p,
                 |v, _, _, cx| {
                     v.settings.allow_drag_reshape = !v.settings.allow_drag_reshape;
@@ -504,67 +545,59 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_integrations(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2p5()
+    fn render_connections(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+        group_box(p)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_3p5()
-                    .py_3()
-                    .rounded(px(12.0))
-                    .bg(p.lens_fill)
-                    .border_1()
-                    .border_color(p.hairline)
+                    .gap_4()
+                    .h(px(50.0))
+                    .px_4()
+                    .child(div().text_size(px(13.0)).text_color(p.ink).child("Rustyfiles"))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child("Rustyfiles Add-on Bridge"))
-                            .child(div().text_xs().text_color(p.ink_muted).child("Local JSON-RPC active (rpc.json) for Shelf handoff, live transfers, and glass sync")),
-                    )
-                    .child(div().px_2p5().py_1().rounded_full().bg(p.accent_soft).text_xs().text_color(p.accent).child("Connected")),
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(7.0)).rounded_full().bg(p.green))
+                            .child(div().text_size(px(12.0)).text_color(p.ink_secondary).child("Connected")),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_3p5()
-                    .py_3()
-                    .rounded(px(12.0))
-                    .bg(p.lens_fill)
-                    .border_1()
+                    .gap_4()
+                    .h(px(50.0))
+                    .px_4()
+                    .border_t_1()
                     .border_color(p.hairline)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child("Coding Agent Hooks"))
-                            .child(div().text_xs().text_color(p.ink_muted).child("Pipes: HyperIsle.AgentEvents.v1 & HyperIsle.AgentAsks.v1")),
-                    )
-                    .child(mode_pill("int-hook", "Export Hook Script", true, p, cx.listener(|v, _, _, cx| {
-                        let dir = v.data_dir.join("hooks");
-                        let _ = std::fs::create_dir_all(&dir);
-                        let script = dir.join("send-event.ps1");
-                        let body = r#"param([string]$Session="claude",[string]$Status="working",[string]$Detail="Running")
+                    .child(div().text_size(px(13.0)).text_color(p.ink).child("Coding Agents"))
+                    .child(action_btn(
+                        "int-hook",
+                        "Export Hook",
+                        false,
+                        p,
+                        cx.listener(|v, _, _, cx| {
+                            let dir = v.data_dir.join("hooks");
+                            let _ = std::fs::create_dir_all(&dir);
+                            let script = dir.join("send-event.ps1");
+                            let body = r#"param([string]$Session="claude",[string]$Status="working",[string]$Detail="Running")
 $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "HyperIsle.AgentEvents.v1", [System.IO.Pipes.PipeDirection]::Out)
 $pipe.Connect(500)
 $sw = New-Object System.IO.StreamWriter($pipe)
 $sw.WriteLine((@{session_id=$Session;kind="claude_code";status=$Status;detail=$Detail} | ConvertTo-Json -Compress))
 $sw.Flush(); $pipe.Dispose()
 "#;
-                        let _ = std::fs::write(&script, body);
-                        v.status_note = Some(format!("Exported hook helper to {}", script.display()));
-                        hi_win::system::shell_open(&dir.display().to_string());
-                        cx.notify();
-                    }))),
+                            let _ = std::fs::write(&script, body);
+                            v.status_note = Some("Hook script exported.".into());
+                            hi_win::system::shell_open(&dir.display().to_string());
+                            cx.notify();
+                        }),
+                    )),
             )
             .into_any_element()
     }
@@ -575,23 +608,26 @@ impl Render for SettingsView {
         let p = GlassPalette::for_mode(self.settings.dark_mode);
         let content = match self.page {
             SettingsPage::Appearance => self.render_appearance(&p, cx),
-            SettingsPage::WidgetsAndPlugins => self.render_widgets_and_plugins(&p, cx),
+            SettingsPage::Widgets => self.render_widgets(&p, cx),
             SettingsPage::Behavior => self.render_behavior(&p, cx),
-            SettingsPage::Integrations => self.render_integrations(&p, cx),
+            SettingsPage::Connections => self.render_connections(&p, cx),
         };
 
         div()
             .flex()
             .w_full()
             .h_full()
-            .bg(p.surface_fallback)
+            .font_family(FONT_UI)
+            .bg(p.window_bg)
             .text_color(p.ink)
             .child(
-                // Left sidebar
+                // Left navigation rail (Windows 11 Fluent)
                 div()
-                    .w(px(196.0))
+                    .w(px(184.0))
                     .h_full()
-                    .p_3()
+                    .bg(p.sidebar_bg)
+                    .px_2p5()
+                    .py_4()
                     .border_r_1()
                     .border_color(p.hairline)
                     .flex()
@@ -599,10 +635,11 @@ impl Render for SettingsView {
                     .gap_1()
                     .child(
                         div()
-                            .px_2p5()
-                            .py_2()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
+                            .px_3()
+                            .pb_3()
+                            .font_family(FONT_DISPLAY)
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.ink)
                             .child("HyperIsle"),
                     )
@@ -610,92 +647,200 @@ impl Render for SettingsView {
                         let sel = pg == self.page;
                         div()
                             .id(SharedString::from(format!("sp-{}", pg.label())))
+                            .relative()
                             .flex()
                             .items_center()
                             .gap_2p5()
-                            .px_2p5()
-                            .py_2()
-                            .rounded(px(10.0))
-                            .bg(if sel { p.accent_soft } else { rgba(0x00000000).into() })
+                            .h(px(34.0))
+                            .px_3()
+                            .rounded(px(6.0))
+                            .bg(if sel { p.lens_fill } else { rgba(0x00000000).into() })
                             .hover(|s| s.bg(p.lens_hover))
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
                                 v.page = pg;
+                                v.status_note = None;
                                 cx.notify();
                             }))
-                            .child(Icon::new(pg.icon()).size(px(15.0)).text_color(if sel { p.accent } else { p.ink_secondary }))
-                            .child(div().text_xs().font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if sel { p.ink } else { p.ink_secondary }).child(pg.label()))
+                            .when(sel, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(0.0))
+                                        .top(px(9.0))
+                                        .w(px(3.0))
+                                        .h(px(16.0))
+                                        .rounded_full()
+                                        .bg(p.accent),
+                                )
+                            })
+                            .child(
+                                Icon::new(pg.icon())
+                                    .size(px(15.0))
+                                    .text_color(if sel { p.ink } else { p.ink_secondary }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                    .text_color(if sel { p.ink } else { p.ink_secondary })
+                                    .child(pg.label()),
+                            )
                     })),
             )
             .child(
-                // Main page body
+                // Main content column
                 div()
                     .flex_1()
                     .h_full()
-                    .p_5()
+                    .px_6()
+                    .py_5()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_4()
                     .overflow_hidden()
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
+                            .font_family(FONT_DISPLAY)
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.ink)
                             .child(self.page.label()),
                     )
                     .child(content)
                     .when_some(self.status_note.clone(), |el, note| {
-                        el.child(div().pt_1().text_xs().text_color(p.accent).child(note))
+                        el.child(div().text_size(px(12.0)).text_color(p.ink_secondary).child(note))
                     }),
             )
     }
 }
 
-fn mode_pill(
+fn group_box(p: &GlassPalette) -> Div {
+    div()
+        .w_full()
+        .rounded(px(8.0))
+        .bg(p.lens_fill)
+        .border_1()
+        .border_color(p.hairline)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+}
+
+fn section_label(text: &'static str, p: &GlassPalette) -> AnyElement {
+    div()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.ink_secondary)
+        .child(text)
+        .into_any_element()
+}
+
+fn fluent_switch(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
+    on: bool,
+    p: &GlassPalette,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let knob = if on { p.accent_text } else { p.ink_secondary };
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(38.0))
+        .h(px(20.0))
+        .px(px(3.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .border_1()
+        .cursor_pointer()
+        .when(on, |d| d.bg(p.accent).border_color(p.accent).justify_end())
+        .when(!on, |d| d.border_color(p.ink_muted).hover(|s| s.bg(p.lens_hover)))
+        .on_mouse_down(MouseButton::Left, on_press)
+        .child(div().size(px(12.0)).rounded_full().bg(knob))
+        .into_any_element()
+}
+
+fn segment_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
     active: bool,
     p: &GlassPalette,
     on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
+        .h(px(26.0))
         .px_3()
-        .py_1()
-        .rounded_full()
-        .bg(if active { p.accent_soft } else { p.track_bg })
-        .border_1()
-        .border_color(if active { p.accent_border } else { p.lens_border })
-        .hover(|s| s.bg(p.lens_hover))
-        .text_xs()
-        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-        .text_color(if active { p.accent } else { p.ink_secondary })
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
         .cursor_pointer()
+        .bg(if active { p.accent } else { rgba(0x00000000).into() })
+        .when(!active, |el| el.hover(|s| s.bg(p.lens_hover)))
+        .text_size(px(12.0))
+        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+        .text_color(if active { p.accent_text } else { p.ink_secondary })
+        .on_mouse_down(MouseButton::Left, on_press)
+        .child(label)
+        .into_any_element()
+}
+
+fn action_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+    p: &GlassPalette,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(28.0))
+        .px_3()
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(primary, |el| {
+            el.bg(p.accent)
+                .text_color(p.accent_text)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!primary, |el| {
+            el.bg(p.lens_fill)
+                .border_1()
+                .border_color(p.lens_border)
+                .hover(|s| s.bg(p.lens_hover))
+                .text_color(p.ink)
+        })
+        .text_size(px(12.0))
         .on_mouse_down(MouseButton::Left, on_press)
         .child(label.into())
         .into_any_element()
 }
 
 fn settings_slider_frac(win_x: f32) -> f32 {
-    // Sidebar 196px + p_5 20px + px_3p5 14px + label 120px + gap 16px = 366px left, ~250px track width
-    let left = 366.0f32;
-    let width = 250.0f32;
+    // Sidebar 184 + px_6 (24) + px_4 (16) + label 124 + gap_4 (16) = 364px left, 248px track width
+    let left = 364.0f32;
+    let width = 248.0f32;
     ((win_x - left) / width).clamp(0.0, 1.0)
 }
 
-/// Opens (or focuses) the dedicated native HyperIsle Settings window.
+/// Opens the native HyperIsle Settings window.
 pub fn open_settings_window(
     data_dir: PathBuf,
     settings: Settings,
     island_entity: WeakEntity<crate::view::IslandView>,
     cx: &mut App,
 ) {
-    let bounds = Bounds::centered(None, size(px(700.0), px(590.0)), cx);
+    let bounds = Bounds::centered(None, size(px(712.0), px(540.0)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("HyperIsle Settings".into()),
+            title: Some("Settings".into()),
             ..Default::default()
         }),
         focus: true,

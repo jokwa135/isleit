@@ -74,6 +74,7 @@ impl WidgetTab {
         }
     }
 
+    #[allow(dead_code)]
     pub fn cycle(self, delta: isize) -> Self {
         let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as isize;
         let len = Self::ALL.len() as isize;

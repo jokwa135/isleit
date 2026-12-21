@@ -23,7 +23,7 @@ use hi_glass::{GlassOptions, GlassState, LookParams, Shadow, island_win};
 use hi_win::media::MediaAction;
 
 use crate::state::{BgUpdate, IslandRuntime, WidgetTab};
-use crate::theme::GlassPalette;
+use crate::theme::{FONT_UI, GlassPalette};
 
 /// Outer transparent GPUI window dimensions (centered at top of primary monitor).
 pub const WINDOW_W: f32 = 480.0;
@@ -1874,10 +1874,11 @@ impl IslandView {
         div()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .justify_between()
             .h_full()
+            .gap_1p5()
             .child(setting_row(
-                "Shape",
+                "Style",
                 p,
                 soft_chip(
                     "cfg-sh",
@@ -1898,7 +1899,7 @@ impl IslandView {
                 ),
             ))
             .child(setting_row(
-                "Rustyfiles Glass Sync",
+                "Sync with Rustyfiles",
                 p,
                 soft_chip(
                     "cfg-sy",
@@ -1916,7 +1917,7 @@ impl IslandView {
                 ),
             ))
             .child(setting_row(
-                "Auto-Tuck in Fullscreen",
+                "Hide in Fullscreen",
                 p,
                 soft_chip(
                     "cfg-tk",
@@ -1931,11 +1932,11 @@ impl IslandView {
                 ),
             ))
             .child(setting_row(
-                "Opacity, Glass & Plugins",
+                "Settings",
                 p,
                 soft_chip(
                     "cfg-open-win",
-                    "Open Settings…",
+                    "Open",
                     true,
                     p,
                     cx.listener(|v, _, _, cx| {
@@ -1977,6 +1978,7 @@ impl Render for IslandView {
         div()
             .w(px(WINDOW_W))
             .h(px(WINDOW_H))
+            .font_family(FONT_UI)
             .flex()
             .flex_col()
             .items_center()
@@ -2172,12 +2174,13 @@ fn setting_row(label: &str, p: &GlassPalette, control: AnyElement) -> AnyElement
         .flex()
         .items_center()
         .justify_between()
+        .gap_2()
+        .h(px(34.0))
         .px_2p5()
-        .py_1p5()
-        .rounded(px(10.0))
+        .rounded(px(8.0))
         .bg(p.lens_fill)
-        .child(div().text_xs().text_color(p.ink).child(label.to_string()))
-        .child(control)
+        .child(div().flex_1().min_w_0().text_xs().text_color(p.ink).child(label.to_string()))
+        .child(div().flex_shrink_0().child(control))
         .into_any_element()
 }
 
