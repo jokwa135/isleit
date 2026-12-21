@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -18,10 +18,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::PCWSTR;
 
@@ -85,6 +85,18 @@ pub fn poll_system_pulse() -> SystemPulse {
     pulse
 }
 
+/// Returns the current cursor position in screen pixels.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
 /// Checks the foreground window and detects whether a fullscreen app or game is active.
 pub fn poll_foreground(ignore_hwnd: isize) -> ForegroundInfo {
     unsafe {
@@ -131,10 +143,12 @@ pub fn poll_foreground(ignore_hwnd: isize) -> ForegroundInfo {
             };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 let m = mi.rcMonitor;
-                is_fullscreen = win_rect.left <= m.left
-                    && win_rect.top <= m.top
-                    && win_rect.right >= m.right
-                    && win_rect.bottom >= m.bottom;
+                let on_primary = m.left == 0 && m.top == 0;
+                is_fullscreen = on_primary
+                    && win_rect.left <= m.left + 2
+                    && win_rect.top <= m.top + 2
+                    && win_rect.right >= m.right - 2
+                    && win_rect.bottom >= m.bottom - 2;
             }
         }
 

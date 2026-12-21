@@ -101,11 +101,11 @@ impl IslandMotion {
         match pose {
             IslandPose::Tucked => {
                 self.width.set_target(84.0);
-                self.height.set_target(8.0);
+                self.height.set_target(4.0);
                 self.top_gap.set_target(0.0);
-                self.corner_radius.set_target(5.0);
+                self.corner_radius.set_target(2.0);
                 self.notch_factor.set_target(1.0);
-                self.opacity.set_target(0.85);
+                self.opacity.set_target(0.0);
             }
             IslandPose::Compact => {
                 self.width.set_target(compact_width.clamp(176.0, 320.0));

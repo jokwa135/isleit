@@ -53,6 +53,8 @@ pub struct IslandView {
     expand_alpha: Spring,
     glass_attached: bool,
     last_hit_rgn: (i32, i32, i32, i32, i32),
+    manually_hidden: bool,
+    fullscreen_tucked: bool,
 }
 
 impl IslandView {
@@ -84,6 +86,8 @@ impl IslandView {
             expand_alpha: Spring::new(0.0, 380.0, 28.0),
             glass_attached: false,
             last_hit_rgn: (0, 0, 0, 0, 0),
+            manually_hidden: false,
+            fullscreen_tucked: false,
         };
         view.attach_or_update_glass(cx);
 
@@ -187,7 +191,7 @@ impl IslandView {
             radius_css: self.rt.motion.corner_radius.value,
             shape: shape_dev,
             notch_factor: self.rt.motion.notch_factor.value,
-            opacity: if self.rt.settings.glass_enabled {
+            opacity: if self.rt.settings.glass_enabled && !self.manually_hidden {
                 self.rt.motion.opacity.value * self.rt.settings.opacity
             } else {
                 0.0
@@ -228,12 +232,18 @@ impl IslandView {
                 BgUpdate::Privacy(p) => self.rt.privacy = p,
                 BgUpdate::Pulse(p) => self.rt.pulse = p,
                 BgUpdate::Foreground(fg) => {
-                    if self.rt.settings.tuck_in_fullscreen
-                        && fg.is_fullscreen
-                        && self.rt.pose == IslandPose::Compact
-                        && !self.hovered
-                    {
-                        self.rt.pose = IslandPose::Tucked;
+                    if self.rt.settings.tuck_in_fullscreen {
+                        if fg.is_fullscreen && !self.hovered {
+                            if self.rt.pose != IslandPose::Tucked {
+                                self.rt.pose = IslandPose::Tucked;
+                                self.fullscreen_tucked = true;
+                            }
+                        } else if !fg.is_fullscreen && self.fullscreen_tucked {
+                            self.fullscreen_tucked = false;
+                            if self.rt.pose == IslandPose::Tucked && !self.manually_hidden {
+                                self.rt.pose = IslandPose::Compact;
+                            }
+                        }
                     }
                     self.rt.foreground = fg;
                 }
@@ -279,12 +289,48 @@ impl IslandView {
             }
         }
 
+        // Reliable Win32 cursor-outside check (WS_EX_NOACTIVATE + SetWindowRgn can miss GPUI on_hover(false))
+        if !self.dragging_master_vol
+            && self.dragging_app_pid.is_none()
+            && self.drag_start_y.is_none()
+            && let Some((cx_px, cy_px)) = hi_win::system::cursor_pos()
+        {
+            let (mon_l, mon_t, mon_w, _) = island_win::primary_monitor_rect();
+            let scale = island_win::dpi_scale(self.hwnd);
+            let pill_w = (self.rt.motion.width.value * scale) as i32;
+            let pill_h = (self.rt.motion.height.value * scale) as i32;
+            let gap = (self.rt.motion.top_gap.value * scale) as i32;
+            let left = mon_l + (mon_w - pill_w) / 2 - 6;
+            let right = left + pill_w + 12;
+            let top = mon_t + gap - 4;
+            let bottom = top + pill_h + 10;
+            let inside = cx_px >= left && cx_px <= right && cy_px >= top && cy_px <= bottom;
+            if !inside && self.hovered {
+                self.hovered = false;
+                if self.rt.pose == IslandPose::Expanded && self.unhovered_at.is_none() {
+                    self.unhovered_at = Some(Instant::now());
+                }
+                dirty = true;
+            } else if !inside && self.rt.pose == IslandPose::Expanded && self.unhovered_at.is_none() {
+                self.unhovered_at = Some(Instant::now());
+            } else if inside && self.rt.pose == IslandPose::Tucked && !self.manually_hidden {
+                self.hovered = true;
+                self.rt.pose = IslandPose::Compact;
+                dirty = true;
+            }
+        }
+
         if self.rt.pose == IslandPose::Expanded
             && !self.hovered
             && let Some(left_at) = self.unhovered_at
             && left_at.elapsed() >= Duration::from_millis(450)
         {
-            self.rt.pose = IslandPose::Compact;
+            self.rt.pose = if self.rt.settings.tuck_in_fullscreen && self.rt.foreground.is_fullscreen {
+                self.fullscreen_tucked = true;
+                IslandPose::Tucked
+            } else {
+                IslandPose::Compact
+            };
             self.unhovered_at = None;
             dirty = true;
         }
@@ -419,18 +465,27 @@ impl IslandView {
         use hi_win::tray::TrayAction;
         match act {
             TrayAction::Toggle => {
-                self.rt.pose = match self.rt.pose {
-                    IslandPose::Expanded => IslandPose::Compact,
-                    _ => IslandPose::Expanded,
-                };
+                if self.manually_hidden {
+                    self.manually_hidden = false;
+                    island_win::set_visible(self.hwnd, true);
+                    self.rt.pose = IslandPose::Compact;
+                } else {
+                    self.rt.pose = match self.rt.pose {
+                        IslandPose::Expanded => IslandPose::Compact,
+                        _ => IslandPose::Expanded,
+                    };
+                }
             }
             TrayAction::OpenSettings => self.open_settings(cx),
             TrayAction::Tuck => {
-                self.rt.pose = if self.rt.pose == IslandPose::Tucked {
-                    IslandPose::Compact
+                self.manually_hidden = !self.manually_hidden;
+                if self.manually_hidden {
+                    self.rt.pose = IslandPose::Tucked;
+                    island_win::set_visible(self.hwnd, false);
                 } else {
-                    IslandPose::Tucked
-                };
+                    island_win::set_visible(self.hwnd, true);
+                    self.rt.pose = IslandPose::Compact;
+                }
             }
             TrayAction::OpenPluginsDir => {
                 let dir = self.rt.data_dir.join("plugins");
@@ -447,16 +502,28 @@ impl IslandView {
     fn handle_ipc(&mut self, cmd: IpcCommand, cx: &mut Context<Self>) {
         match cmd {
             IpcCommand::Show => {
+                self.manually_hidden = false;
+                island_win::set_visible(self.hwnd, true);
                 if self.rt.pose == IslandPose::Tucked {
                     self.rt.pose = IslandPose::Compact;
                 }
             }
-            IpcCommand::Hide => self.rt.pose = IslandPose::Tucked,
+            IpcCommand::Hide => {
+                self.manually_hidden = true;
+                self.rt.pose = IslandPose::Tucked;
+                island_win::set_visible(self.hwnd, false);
+            }
             IpcCommand::Toggle => {
-                self.rt.pose = match self.rt.pose {
-                    IslandPose::Expanded => IslandPose::Compact,
-                    _ => IslandPose::Expanded,
-                };
+                if self.manually_hidden {
+                    self.manually_hidden = false;
+                    island_win::set_visible(self.hwnd, true);
+                    self.rt.pose = IslandPose::Compact;
+                } else {
+                    self.rt.pose = match self.rt.pose {
+                        IslandPose::Expanded => IslandPose::Compact,
+                        _ => IslandPose::Expanded,
+                    };
+                }
             }
             IpcCommand::OpenSettings => self.open_settings(cx),
             IpcCommand::SetWidget(w) => {
@@ -1964,14 +2031,7 @@ impl Render for IslandView {
         let notch_top_r = r * (1.0 - self.rt.motion.notch_factor.value).max(0.0);
 
         let content: AnyElement = match self.rt.pose {
-            IslandPose::Tucked => div()
-                .w_full()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().w(px(30.0)).h(px(3.0)).rounded_full().bg(p.ink_muted))
-                .into_any_element(),
+            IslandPose::Tucked => div().w_full().h_full().into_any_element(),
             IslandPose::Compact => self.render_compact(&p),
             IslandPose::Expanded => self.render_expanded(&p, cx),
         };
