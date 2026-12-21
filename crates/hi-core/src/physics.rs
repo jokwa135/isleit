@@ -81,46 +81,52 @@ impl IslandMotion {
             IslandShape::Floating => (10.0, 0.0),
         };
         Self {
-            width: Spring::new(240.0, 340.0, 30.0),
-            height: Spring::new(36.0, 340.0, 30.0),
-            top_gap: Spring::new(gap, 300.0, 28.0),
-            corner_radius: Spring::new(18.0, 300.0, 28.0),
-            notch_factor: Spring::new(notch, 260.0, 26.0),
-            opacity: Spring::new(1.0, 280.0, 28.0),
+            width: Spring::new(192.0, 420.0, 23.0),
+            height: Spring::new(34.0, 420.0, 23.0),
+            top_gap: Spring::new(gap, 360.0, 22.0),
+            corner_radius: Spring::new(16.0, 340.0, 22.0),
+            notch_factor: Spring::new(notch, 320.0, 22.0),
+            opacity: Spring::new(1.0, 300.0, 24.0),
         }
     }
 
-    /// Updates spring targets for the desired pose, shape, and optional compact width boost.
-    pub fn set_pose(&mut self, pose: IslandPose, shape: IslandShape, compact_width: f32) {
+    /// Updates spring targets for the desired pose, shape, and tailored expanded dimensions.
+    pub fn set_pose_sized(
+        &mut self,
+        pose: IslandPose,
+        shape: IslandShape,
+        compact_width: f32,
+        expanded_size: (f32, f32),
+    ) {
         match pose {
             IslandPose::Tucked => {
-                self.width.set_target(96.0);
-                self.height.set_target(10.0);
+                self.width.set_target(84.0);
+                self.height.set_target(8.0);
                 self.top_gap.set_target(0.0);
-                self.corner_radius.set_target(6.0);
+                self.corner_radius.set_target(5.0);
                 self.notch_factor.set_target(1.0);
                 self.opacity.set_target(0.85);
             }
             IslandPose::Compact => {
-                self.width.set_target(compact_width.clamp(210.0, 420.0));
-                self.height.set_target(38.0);
+                self.width.set_target(compact_width.clamp(176.0, 320.0));
+                self.height.set_target(34.0);
                 match shape {
                     IslandShape::Notch => {
                         self.top_gap.set_target(0.0);
                         self.notch_factor.set_target(1.0);
-                        self.corner_radius.set_target(18.0);
+                        self.corner_radius.set_target(16.0);
                     }
                     IslandShape::Floating => {
-                        self.top_gap.set_target(10.0);
+                        self.top_gap.set_target(8.0);
                         self.notch_factor.set_target(0.0);
-                        self.corner_radius.set_target(19.0);
+                        self.corner_radius.set_target(17.0);
                     }
                 }
                 self.opacity.set_target(1.0);
             }
             IslandPose::Expanded => {
-                self.width.set_target(568.0);
-                self.height.set_target(304.0);
+                self.width.set_target(expanded_size.0.clamp(340.0, 440.0));
+                self.height.set_target(expanded_size.1.clamp(150.0, 272.0));
                 match shape {
                     IslandShape::Notch => {
                         self.top_gap.set_target(0.0);
@@ -128,14 +134,19 @@ impl IslandMotion {
                         self.corner_radius.set_target(24.0);
                     }
                     IslandShape::Floating => {
-                        self.top_gap.set_target(12.0);
+                        self.top_gap.set_target(10.0);
                         self.notch_factor.set_target(0.0);
-                        self.corner_radius.set_target(24.0);
+                        self.corner_radius.set_target(26.0);
                     }
                 }
                 self.opacity.set_target(1.0);
             }
         }
+    }
+
+    /// Convenience wrapper using default expanded size.
+    pub fn set_pose(&mut self, pose: IslandPose, shape: IslandShape, compact_width: f32) {
+        self.set_pose_sized(pose, shape, compact_width, (408.0, 224.0));
     }
 
     pub fn step(&mut self, dt: f32) {

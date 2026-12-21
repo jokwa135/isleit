@@ -5,7 +5,7 @@
 //!   --version          Print version and exit
 //!   --check            Run self-diagnostic check and exit
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 mod state;
 mod theme;
@@ -135,6 +135,7 @@ fn main() {
 
     let (mon_l, mon_t, mon_w, _) = island_win::primary_monitor_rect();
 
+    gpui_windows::SMOOTH_SCROLL.store(false, std::sync::atomic::Ordering::Relaxed);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
@@ -180,6 +181,7 @@ fn main() {
                     let phys_h = (WINDOW_H * scale) as i32;
                     let phys_x = mon_l + (mon_w - phys_w) / 2;
                     island_win::set_island_rect(hwnd, phys_x, mon_t, phys_w, phys_h);
+                    island_win::set_visible(hwnd, true);
                 })
                 .detach();
             }

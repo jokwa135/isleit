@@ -1,16 +1,22 @@
-//! Interactive HyperGlass GPUI Island View.
-//! Handles liquid morph animations, hover/click/scroll/drag gestures, compact pill modes,
-//! and all 9 expanded widgets + Settings.
+//! Navisle-faithful Dynamic Island UI rendered over live HyperGlass.
+//!
+//! Design principles:
+//! - Compact pill is ultra-minimal: crisp left icon/art + right time/waveform/dot (zero clutter).
+//! - Expanded island dynamically morphs its width & height to fit each activity organically.
+//! - Zero text-heavy tab bar: a quiet bottom icon rail with crisp Lucide vector icons (`gpui_kit::component::Icon`).
+//! - Clear GPUI surface over the live D3D11 HyperGlass shader so optical refraction & specular rim lead.
 
 use std::time::{Duration, Instant};
 
 use chrono::{FixedOffset, Local, Utc};
+use gpui_kit::assets::IconName as L;
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hi_core::agents::AgentStatus;
 use hi_core::focus::FocusPhase;
 use hi_core::ipc::IpcCommand;
-use hi_core::physics::{IslandPose, evaluate_vertical_drag};
+use hi_core::physics::{IslandPose, Spring, evaluate_vertical_drag};
 use hi_core::settings::{AmbientNoise, IslandShape};
 use hi_core::stores::{format_bytes, relative_age};
 use hi_glass::{GlassOptions, GlassState, LookParams, Shadow, island_win};
@@ -19,36 +25,68 @@ use hi_win::media::MediaAction;
 use crate::state::{BgUpdate, IslandRuntime, WidgetTab};
 use crate::theme::GlassPalette;
 
-/// Outer transparent GPUI window dimensions (gives headroom for soft HyperGlass shadows).
-pub const WINDOW_W: f32 = 620.0;
-pub const WINDOW_H: f32 = 360.0;
+/// Outer transparent GPUI window dimensions (centered at top of primary monitor).
+pub const WINDOW_W: f32 = 480.0;
+pub const WINDOW_H: f32 = 320.0;
 
 pub struct IslandView {
     pub rt: IslandRuntime,
     hwnd: isize,
     drag_start_y: Option<f32>,
+    drag_current_dy: f32,
+    pressing: bool,
+    dragging_master_vol: bool,
+    dragging_app_pid: Option<u32>,
     last_frame: Instant,
     last_second_tick: Instant,
     last_glass_sync: Instant,
+    anim_phase: f32,
     hovered: bool,
+    unhovered_at: Option<Instant>,
+    scroll_accum: f32,
+    last_scroll_switch: Instant,
+    // Seamless motion springs for section crossfade+glide, switcher pill glide, and expand fade
+    prev_tab: Option<WidgetTab>,
+    transition_dir: f32,
+    section_progress: Spring,
+    switcher_y: Spring,
+    expand_alpha: Spring,
     glass_attached: bool,
+    last_hit_rgn: (i32, i32, i32, i32, i32),
 }
 
 impl IslandView {
     pub fn new(rt: IslandRuntime, hwnd: isize, cx: &mut Context<Self>) -> Self {
+        let initial_idx = WidgetTab::ALL
+            .iter()
+            .position(|&t| t == rt.active_tab)
+            .unwrap_or(0) as f32;
         let mut view = Self {
             rt,
             hwnd,
             drag_start_y: None,
+            drag_current_dy: 0.0,
+            pressing: false,
+            dragging_master_vol: false,
+            dragging_app_pid: None,
             last_frame: Instant::now(),
             last_second_tick: Instant::now(),
             last_glass_sync: Instant::now(),
+            anim_phase: 0.0,
             hovered: false,
+            unhovered_at: None,
+            scroll_accum: 0.0,
+            last_scroll_switch: Instant::now() - Duration::from_secs(1),
+            prev_tab: None,
+            transition_dir: 1.0,
+            section_progress: Spring::new(1.0, 360.0, 28.0),
+            switcher_y: Spring::new(initial_idx * 10.0, 480.0, 28.0),
+            expand_alpha: Spring::new(0.0, 380.0, 28.0),
             glass_attached: false,
+            last_hit_rgn: (0, 0, 0, 0, 0),
         };
-        view.attach_or_update_glass();
+        view.attach_or_update_glass(cx);
 
-        // 60 FPS animation + background update pump
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -75,7 +113,41 @@ impl IslandView {
         }
     }
 
-    fn attach_or_update_glass(&mut self) {
+    fn expanded_size(&self) -> (f32, f32) {
+        match self.rt.active_tab {
+            WidgetTab::Media => (372.0, 148.0),
+            WidgetTab::Focus => (372.0, 174.0),
+            WidgetTab::Clock => (388.0, 178.0),
+            WidgetTab::Mixer => (388.0, 212.0),
+            WidgetTab::Settings => (388.0, 192.0),
+            WidgetTab::Inbox
+            | WidgetTab::Clipboard
+            | WidgetTab::Notes
+            | WidgetTab::Shelf
+            | WidgetTab::Agents => (396.0, 224.0),
+        }
+    }
+
+    fn compact_width(&self) -> f32 {
+        if !self.rt.hub.activities().is_empty() {
+            return 280.0;
+        }
+        if self.rt.hub.active_agent().is_some() {
+            return 264.0;
+        }
+        if self.rt.volume_hud_ticks > 0 {
+            return 236.0;
+        }
+        if self.rt.focus.running {
+            return 216.0;
+        }
+        if self.rt.media.active && self.rt.media.playing {
+            return 268.0;
+        }
+        192.0
+    }
+
+    fn attach_or_update_glass(&mut self, cx: &mut Context<Self>) {
         if self.hwnd == 0 {
             return;
         }
@@ -84,22 +156,30 @@ impl IslandView {
         let h = self.rt.motion.height.value;
         let top_gap = self.rt.motion.top_gap.value;
         let left_css = (WINDOW_W - w) * 0.5;
-        let shape_dev = [
-            left_css * scale,
-            top_gap * scale,
-            w * scale,
-            h * scale,
-        ];
+        let shape_dev = [left_css * scale, top_gap * scale, w * scale, h * scale];
 
-        // Update Win32 hit-test region so transparent margins click straight through
-        island_win::set_hit_region(
-            self.hwnd,
-            shape_dev[0] as i32,
-            shape_dev[1] as i32,
-            shape_dev[2] as i32,
-            shape_dev[3] as i32,
-            (self.rt.motion.corner_radius.value * scale) as i32,
+        // Compute target hit region (update on pose/target change, not 60x/sec during spring motion,
+        // so DWM never stutters re-clipping the window mid-animation)
+        let tw = self.rt.motion.width.target.max(w);
+        let th = self.rt.motion.height.target.max(h);
+        let tgap = self.rt.motion.top_gap.target.min(top_gap);
+        let tleft_css = (WINDOW_W - tw) * 0.5;
+        let rgn = (
+            (tleft_css * scale) as i32,
+            (tgap * scale) as i32,
+            (tw * scale) as i32,
+            (th * scale) as i32,
+            (self.rt.motion.corner_radius.target * scale) as i32,
         );
+        if rgn != self.last_hit_rgn {
+            self.last_hit_rgn = rgn;
+            let hwnd = self.hwnd;
+            let is_notch = self.rt.motion.notch_factor.target > 0.5;
+            cx.spawn(async move |_, _| {
+                island_win::set_hit_region(hwnd, (rgn.0 - 1).max(0), rgn.1.max(0), rgn.2 + 2, rgn.3 + 2, rgn.4 + 1, is_notch);
+            })
+            .detach();
+        }
 
         let opts = GlassOptions {
             dark: self.effective_dark(),
@@ -132,7 +212,6 @@ impl IslandView {
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
 
-        // Drain background system & IPC updates
         while let Ok(msg) = self.rt.bg_rx.try_recv() {
             dirty = true;
             match msg {
@@ -141,7 +220,7 @@ impl IslandView {
                     if self.rt.last_master_vol >= 0.0
                         && (a.master_volume - self.rt.last_master_vol).abs() > 0.015
                     {
-                        self.rt.volume_hud_ticks = 90; // ~1.5s volume pill HUD
+                        self.rt.volume_hud_ticks = 90;
                     }
                     self.rt.last_master_vol = a.master_volume;
                     self.rt.audio = a;
@@ -178,19 +257,12 @@ impl IslandView {
             dirty = true;
         }
 
-        // 1-second timer tick (Focus Pomodoro + clock refresh)
         if self.last_second_tick.elapsed() >= Duration::from_secs(1) {
             self.last_second_tick = Instant::now();
-            if let Some(done) = self.rt.focus.tick_second(&self.rt.data_dir) {
-                self.rt.status_banner = Some(match done {
-                    FocusPhase::Work => "Focus session complete! Take a break.".into(),
-                    _ => "Break finished. Ready to focus.".into(),
-                });
-            }
+            let _ = self.rt.focus.tick_second(&self.rt.data_dir);
             dirty = true;
         }
 
-        // Periodic Rustyfiles HyperGlass settings sync (every 3s)
         if self.rt.settings.sync_rustyfiles_glass
             && self.last_glass_sync.elapsed() >= Duration::from_secs(3)
         {
@@ -206,21 +278,83 @@ impl IslandView {
             }
         }
 
-        // Advance liquid spring physics
+        if self.rt.pose == IslandPose::Expanded
+            && !self.hovered
+            && let Some(left_at) = self.unhovered_at
+            && left_at.elapsed() >= Duration::from_millis(450)
+        {
+            self.rt.pose = IslandPose::Compact;
+            self.unhovered_at = None;
+            dirty = true;
+        }
+
         let dt = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
-        let compact_w = self.rt.desired_compact_width();
+
+        if self.rt.media.active && self.rt.media.playing {
+            self.anim_phase = (self.anim_phase + dt * 5.2) % (std::f32::consts::TAU);
+            dirty = true;
+        }
+
+        let mut cw = self.compact_width();
+        let es = self.expanded_size();
+        // Hover anticipation bloom + tactile press squish (like Navisle's FollowHover + PressMotion)
+        if self.rt.pose == IslandPose::Compact {
+            if self.hovered {
+                cw += 22.0;
+            }
+            if self.pressing {
+                cw -= 8.0;
+            }
+        }
         self.rt
             .motion
-            .set_pose(self.rt.pose, self.rt.settings.shape, compact_w);
-        let was_settled = self.rt.motion.is_settled();
+            .set_pose_sized(self.rt.pose, self.rt.settings.shape, cw, es);
+        if self.rt.pose == IslandPose::Compact && self.hovered && !self.pressing {
+            self.rt.motion.height.set_target(38.0);
+        } else if self.rt.pose == IslandPose::Compact && self.pressing {
+            self.rt.motion.height.set_target(32.0);
+        }
+        // Live liquid drag suction while pulling the notch down or pushing up
+        if self.drag_start_y.is_some() && self.drag_current_dy.abs() > 2.0 {
+            let pull = self.drag_current_dy.clamp(-24.0, 42.0);
+            if self.rt.pose == IslandPose::Compact {
+                if pull > 0.0 {
+                    let t = (pull / 36.0).clamp(0.0, 1.0);
+                    self.rt.motion.top_gap.set_target(t * 14.0);
+                    self.rt.motion.notch_factor.set_target(1.0 - t);
+                } else {
+                    self.rt.motion.height.set_target((34.0 + pull * 0.7).max(10.0));
+                }
+            }
+        }
+        let was_settled = self.rt.motion.is_settled()
+            && self.section_progress.is_settled()
+            && self.switcher_y.is_settled()
+            && self.expand_alpha.is_settled();
+
         self.rt.motion.step(dt);
-        if !was_settled || !self.rt.motion.is_settled() {
+
+        // Advance section crossfade+glide, switcher pill glide, and expand opacity springs
+        self.expand_alpha
+            .set_target(if self.rt.pose == IslandPose::Expanded { 1.0 } else { 0.0 });
+        self.section_progress.step(dt);
+        self.switcher_y.step(dt);
+        self.expand_alpha.step(dt);
+        if self.section_progress.is_settled() && self.section_progress.value >= 0.99 {
+            self.prev_tab = None;
+        }
+
+        let now_settled = self.rt.motion.is_settled()
+            && self.section_progress.is_settled()
+            && self.switcher_y.is_settled()
+            && self.expand_alpha.is_settled();
+        if !was_settled || !now_settled {
             dirty = true;
         }
 
         if dirty {
-            self.attach_or_update_glass();
+            self.attach_or_update_glass(cx);
             cx.notify();
         }
     }
@@ -241,24 +375,18 @@ impl IslandView {
             }
             IpcCommand::SetWidget(w) => {
                 if let Some(tab) = WidgetTab::from_name(&w) {
-                    self.rt.active_tab = tab;
+                    self.switch_tab(tab, 1.0);
                     self.rt.pose = IslandPose::Expanded;
                 }
             }
             IpcCommand::ShelfAdd(paths) => {
-                let n = self.rt.shelf.add_paths(&paths);
-                if n > 0 {
-                    self.rt.active_tab = WidgetTab::Shelf;
+                if self.rt.shelf.add_paths(&paths) > 0 {
+                    self.switch_tab(WidgetTab::Shelf, 1.0);
                     self.rt.pose = IslandPose::Expanded;
-                    self.rt.status_banner = Some(format!("Added {n} item(s) to HyperIsle Shelf"));
                 }
             }
-            IpcCommand::ActivityUpdate(act) => {
-                self.rt.hub.upsert_activity(act);
-            }
-            IpcCommand::ActivityClear(id) => {
-                self.rt.hub.remove_activity(&id);
-            }
+            IpcCommand::ActivityUpdate(act) => self.rt.hub.upsert_activity(act),
+            IpcCommand::ActivityClear(id) => self.rt.hub.remove_activity(&id),
             IpcCommand::SyncGlass {
                 frost,
                 tint,
@@ -288,9 +416,36 @@ impl IslandView {
                     saturation: self.rt.settings.saturation,
                 });
             }
-            IpcCommand::AgentEvent(ev) => {
-                self.rt.hub.record_event(ev);
-            }
+            IpcCommand::AgentEvent(ev) => self.rt.hub.record_event(ev),
+        }
+    }
+
+    fn switch_tab(&mut self, next: WidgetTab, explicit_dir: f32) {
+        if next == self.rt.active_tab {
+            return;
+        }
+        let old_idx = WidgetTab::ALL
+            .iter()
+            .position(|&t| t == self.rt.active_tab)
+            .unwrap_or(0) as isize;
+        let new_idx = WidgetTab::ALL
+            .iter()
+            .position(|&t| t == next)
+            .unwrap_or(0) as isize;
+        self.prev_tab = Some(self.rt.active_tab);
+        self.rt.active_tab = next;
+        self.transition_dir = if explicit_dir != 0.0 {
+            explicit_dir
+        } else if new_idx >= old_idx {
+            1.0
+        } else {
+            -1.0
+        };
+        self.section_progress.snap(0.0);
+        self.section_progress.set_target(1.0);
+        self.switcher_y.set_target(new_idx as f32 * 10.0);
+        if next == WidgetTab::Inbox {
+            self.rt.inbox.mark_all_read();
         }
     }
 
@@ -298,13 +453,13 @@ impl IslandView {
         let _ = self.rt.settings.save(&self.rt.data_dir);
     }
 
-    // ----------------------------------------------------------------------- Compact Pill UI
+    // ----------------------------------------------------------------------- Compact Pill (Navisle minimal)
 
-    fn render_compact(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_compact(&self, p: &GlassPalette) -> AnyElement {
         let activities = self.rt.hub.activities();
         let active_agent = self.rt.hub.active_agent();
 
-        // Priority 1: Live Rustyfiles / HyperDownload transfer progress pill
+        // 1. Live Rustyfiles / HyperDownload activity
         if let Some(act) = activities.first() {
             let pct = (act.progress.clamp(0.0, 1.0) * 100.0) as u32;
             return div()
@@ -313,33 +468,33 @@ impl IslandView {
                 .justify_between()
                 .w_full()
                 .h_full()
-                .px_4()
+                .px_3p5()
                 .gap_2()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(p.accent))
+                        .child(Icon::new(L::Download).size(px(13.0)).text_color(p.accent))
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(truncate(&act.label, 24)),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .child(truncate(&act.label, 20)),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.accent)
-                        .font_weight(FontWeight::BOLD)
                         .child(format!("{pct}%")),
                 )
                 .into_any_element();
         }
 
-        // Priority 2: Coding Agent active / waiting for input
+        // 2. Active coding agent
         if let Some(agent) = active_agent {
             let dot = match agent.status {
                 AgentStatus::WaitingForInput => p.amber,
@@ -347,88 +502,65 @@ impl IslandView {
                 AgentStatus::Error => p.red,
                 _ => p.green,
             };
-            let badge = match agent.status {
-                AgentStatus::WaitingForInput => "Needs input",
-                AgentStatus::Working => "Working",
-                _ => "Ready",
-            };
             return div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .w_full()
                 .h_full()
-                .px_4()
+                .px_3p5()
                 .gap_2()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot))
+                        .child(Icon::new(L::Terminal).size(px(13.0)).text_color(dot))
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(format!("{}: {}", agent.kind.display_name(), truncate(&agent.detail, 18))),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .child(truncate(agent.kind.display_name(), 16)),
                         ),
                 )
-                .child(
-                    div()
-                        .px_2()
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(p.pill_bg)
-                        .text_xs()
-                        .text_color(dot)
-                        .child(badge),
-                )
+                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
                 .into_any_element();
         }
 
-        // Priority 3: Volume HUD flash
+        // 3. Volume HUD
         if self.rt.volume_hud_ticks > 0 {
-            let pct = (self.rt.audio.master_volume * 100.0).round() as u32;
+            let icon = if self.rt.audio.master_muted {
+                L::VolumeX
+            } else {
+                L::Volume2
+            };
             return div()
                 .flex()
                 .items_center()
-                .justify_between()
                 .w_full()
                 .h_full()
-                .px_4()
-                .gap_3()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .child(if self.rt.audio.master_muted { "Muted" } else { "Volume" }),
-                )
+                .px_3p5()
+                .gap_2p5()
+                .child(Icon::new(icon).size(px(14.0)).text_color(p.ink))
                 .child(
                     div()
                         .flex_1()
-                        .h(px(5.0))
+                        .h(px(4.0))
                         .rounded_full()
-                        .bg(p.pill_bg)
+                        .bg(p.track_bg)
                         .child(
                             div()
                                 .h_full()
                                 .w(relative(self.rt.audio.master_volume.clamp(0.0, 1.0)))
                                 .rounded_full()
-                                .bg(p.accent),
+                                .bg(p.ink),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_secondary)
-                        .child(format!("{pct}%")),
                 )
                 .into_any_element();
         }
 
-        // Priority 4: Active Focus Timer
+        // 4. Active Focus Timer
         if self.rt.focus.running {
             return div()
                 .flex()
@@ -436,32 +568,31 @@ impl IslandView {
                 .justify_between()
                 .w_full()
                 .h_full()
-                .px_4()
+                .px_3p5()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(p.green))
+                        .gap_1p5()
+                        .child(Icon::new(L::Timer).size(px(13.0)).text_color(p.green))
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(if self.rt.focus.zen_active { "Zen Focus" } else { "Focus" }),
+                                .text_color(p.ink_secondary)
+                                .child(if self.rt.focus.zen_active { "Zen" } else { "Focus" }),
                         ),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text_primary)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.ink)
                         .child(self.rt.focus.formatted_remaining()),
                 )
                 .into_any_element();
         }
 
-        // Priority 5: Now Playing compact pill
+        // 5. Now Playing compact pill: artwork chip on left, animated AudioMeter bars on right
         if self.rt.media.active && self.rt.media.playing {
             return div()
                 .flex()
@@ -469,43 +600,37 @@ impl IslandView {
                 .justify_between()
                 .w_full()
                 .h_full()
-                .px_4()
+                .px_3()
                 .gap_2()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(p.green))
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent_soft)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(L::Music).size(px(11.0)).text_color(p.accent)),
+                        )
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(truncate(&self.rt.media.title, 22)),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .child(truncate(&self.rt.media.title, 18)),
                         ),
                 )
-                .child(
-                    div()
-                        .id("compact-pp")
-                        .px_2()
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(p.pill_bg)
-                        .hover(|s| s.bg(p.pill_active))
-                        .text_xs()
-                        .text_color(p.text_primary)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|_, _, _, _| {
-                            std::thread::spawn(|| hi_win::media::send_media_action(MediaAction::PlayPause));
-                        }))
-                        .child("||"),
-                )
+                .child(self.audio_meter(p, 5))
                 .into_any_element();
         }
 
-        // Default resting pill: Local Clock + Privacy Dots + System Pulse + Unread Badge
-        let time_str = Local::now().format("%H:%M").to_string();
+        // 6. Clean Resting Notch / Pill: crisp date on left, time + subtle privacy/unread dots on right
+        let now = Local::now();
         let unread = self.rt.inbox.unread_count();
         div()
             .flex()
@@ -514,213 +639,246 @@ impl IslandView {
             .w_full()
             .h_full()
             .px_4()
-            .gap_2()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_primary)
-                            .child(time_str),
+                            .text_color(p.ink_secondary)
+                            .child(now.format("%a %d").to_string()),
                     )
                     .when(self.rt.privacy.cam_in_use, |el| {
-                        el.child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(p.green))
+                        el.child(div().size(px(6.0)).rounded_full().bg(p.green))
                     })
                     .when(self.rt.privacy.mic_in_use, |el| {
-                        el.child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(p.amber))
+                        el.child(div().size(px(6.0)).rounded_full().bg(p.amber))
                     }),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .when(self.rt.settings.show_system_pulse, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .child(format!(
-                                    "CPU {}% · RAM {}%",
-                                    self.rt.pulse.cpu_percent, self.rt.pulse.ram_percent
-                                )),
-                        )
-                    })
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .child(now.format("%H:%M").to_string()),
+                    )
                     .when(unread > 0, |el| {
-                        el.child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(p.accent)
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgba(0x0B0E14FF))
-                                .child(format!("{unread}")),
-                        )
+                        el.child(div().size(px(6.0)).rounded_full().bg(p.accent))
                     }),
             )
             .into_any_element()
     }
 
-    // ----------------------------------------------------------------------- Expanded Deck UI
+    fn audio_meter(&self, p: &GlassPalette, bars: usize) -> AnyElement {
+        div()
+            .flex()
+            .items_end()
+            .gap(px(2.5))
+            .h(px(14.0))
+            .children((0..bars).map(|i| {
+                let wave = ((self.anim_phase + i as f32 * 1.15).sin() * 0.5 + 0.5).clamp(0.18, 1.0);
+                let col = if i % 2 == 0 { p.accent } else { p.ink };
+                div()
+                    .w(px(2.5))
+                    .h(px(3.0 + wave * 11.0))
+                    .rounded_full()
+                    .bg(col)
+            }))
+            .into_any_element()
+    }
+
+    // ----------------------------------------------------------------------- Expanded Island (Seamless crossfade + glide + gliding dot pill)
+
+    fn render_tab_body(&self, tab: WidgetTab, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+        match tab {
+            WidgetTab::Media => self.render_media(p, cx),
+            WidgetTab::Inbox => self.render_inbox(p, cx),
+            WidgetTab::Focus => self.render_focus(p, cx),
+            WidgetTab::Clipboard => self.render_clipboard(p, cx),
+            WidgetTab::Notes => self.render_notes(p, cx),
+            WidgetTab::Mixer => self.render_mixer(p, cx),
+            WidgetTab::Shelf => self.render_shelf(p, cx),
+            WidgetTab::Agents => self.render_agents(p, cx),
+            WidgetTab::Clock => self.render_clock(p),
+            WidgetTab::Settings => self.render_settings(p, cx),
+        }
+    }
 
     fn render_expanded(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
         let active = self.rt.active_tab;
+        let prog = self.section_progress.value.clamp(0.0, 1.0);
+        let exp_a = self.expand_alpha.value.clamp(0.0, 1.0);
+        let dir = self.transition_dir;
 
-        let tab_bar = div()
+        // Incoming view glides smoothly into place + fades in
+        let in_offset_y = (1.0 - prog) * 20.0 * dir + (1.0 - exp_a) * 10.0;
+        let in_opacity = prog * exp_a;
+        let current_layer = div()
+            .absolute()
+            .inset_0()
+            .pl_4()
+            .pr_2()
+            .pt(px((14.0 + in_offset_y).max(0.0)))
+            .pb_3p5()
+            .opacity(in_opacity)
+            .overflow_hidden()
+            .child(self.render_tab_body(active, p, cx));
+
+        // Outgoing view simultaneously glides away + fades out (zero hard snap)
+        let outgoing_layer = self.prev_tab.filter(|&pt| pt != active && prog < 0.98).map(|pt| {
+            let out_offset_y = -prog * 16.0 * dir;
+            let out_opacity = ((1.0 - prog) * exp_a).clamp(0.0, 1.0);
+            div()
+                .absolute()
+                .inset_0()
+                .pl_4()
+                .pr_2()
+                .pt(px((14.0 + out_offset_y).max(0.0)))
+                .pb_3p5()
+                .opacity(out_opacity)
+                .overflow_hidden()
+                .child(self.render_tab_body(pt, p, cx))
+        });
+
+        // Right-edge vertical dot switcher with a liquid spring-gliding active pill marker
+        let total_h = (WidgetTab::ALL.len().saturating_sub(1) as f32) * 10.0 + 12.0;
+        let marker_y = self.switcher_y.value.clamp(0.0, (total_h - 12.0).max(0.0));
+
+        let dot_switcher = div()
             .flex()
             .items_center()
-            .justify_between()
-            .w_full()
-            .px_3()
-            .pt_2()
-            .pb_1()
-            .gap_1()
+            .justify_center()
+            .pr_2()
+            .pl_0p5()
+            .h_full()
+            .opacity(exp_a)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .children(WidgetTab::ALL.iter().copied().map(|tab| {
-                        let is_sel = tab == active;
+                    .relative()
+                    .w(px(18.0))
+                    .h(px(total_h))
+                    .children(WidgetTab::ALL.iter().copied().enumerate().map(|(i, tab)| {
                         div()
-                            .id(SharedString::from(format!("tab-{}", tab.label())))
-                            .px_1p5()
-                            .py(px(3.0))
-                            .rounded_full()
-                            .text_xs()
-                            .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                            .bg(if is_sel { p.pill_active } else { rgba(0x00000000).into() })
-                            .text_color(if is_sel { p.text_primary } else { p.text_secondary })
-                            .hover(|s| s.bg(p.pill_bg))
+                            .id(SharedString::from(format!("dot-{}", tab.label())))
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(i as f32 * 10.0))
+                            .w(px(18.0))
+                            .h(px(10.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.rt.active_tab = tab;
-                                if tab == WidgetTab::Inbox {
-                                    v.rt.inbox.mark_all_read();
-                                }
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
+                                cx.stop_propagation();
+                                v.switch_tab(tab, 0.0);
+                                log::info!("hyperisle dot click -> {:?}", tab);
                                 cx.notify();
                             }))
-                            .child(tab.label())
-                    })),
-            )
-            .child(
-                div()
-                    .id("collapse-btn")
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded_full()
-                    .bg(p.pill_bg)
-                    .hover(|s| s.bg(p.pill_active))
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.rt.pose = IslandPose::Compact;
-                        cx.notify();
+                            .child(div().size(px(4.0)).rounded_full().bg(p.ink_muted))
                     }))
-                    .child("×"),
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(7.0))
+                            .top(px(marker_y))
+                            .w(px(4.0))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(p.ink),
+                    ),
             );
-
-        let body = match active {
-            WidgetTab::Media => self.render_media_widget(p, cx),
-            WidgetTab::Inbox => self.render_inbox_widget(p, cx),
-            WidgetTab::Focus => self.render_focus_widget(p, cx),
-            WidgetTab::Clipboard => self.render_clipboard_widget(p, cx),
-            WidgetTab::Notes => self.render_notes_widget(p, cx),
-            WidgetTab::Mixer => self.render_mixer_widget(p, cx),
-            WidgetTab::Shelf => self.render_shelf_widget(p, cx),
-            WidgetTab::Agents => self.render_agents_widget(p, cx),
-            WidgetTab::Clock => self.render_clock_widget(p),
-            WidgetTab::Settings => self.render_settings_widget(p, cx),
-        };
 
         div()
             .flex()
-            .flex_col()
+            .items_center()
             .w_full()
             .h_full()
-            .child(tab_bar)
-            .child(div().w_full().h(px(1.0)).bg(p.border_hairline))
             .child(
                 div()
+                    .relative()
                     .flex_1()
-                    .w_full()
-                    .p_3()
+                    .h_full()
                     .overflow_hidden()
-                    .child(body),
+                    .children(outgoing_layer)
+                    .child(current_layer),
             )
+            .child(dot_switcher)
             .into_any_element()
     }
 
-    fn render_media_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_media(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
         let m = &self.rt.media;
         let ratio = if m.duration_secs > 1.0 {
             (m.position_secs / m.duration_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        let pos = fmt_mmss(m.position_secs as u32);
-        let dur = fmt_mmss(m.duration_secs as u32);
 
         div()
             .flex()
             .flex_col()
             .justify_between()
             .h_full()
-            .gap_3()
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_3()
                     .child(
                         div()
-                            .w(px(64.0))
-                            .h(px(64.0))
-                            .rounded(px(14.0))
-                            .bg(p.accent_soft)
-                            .border_1()
-                            .border_color(p.border_hairline)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_lg()
-                            .text_color(p.accent)
-                            .child("♪"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .child(if m.active {
-                                        truncate(&m.title, 38)
-                                    } else {
-                                        "Nothing Playing".into()
-                                    }),
+                                    .size(px(52.0))
+                                    .rounded(px(14.0))
+                                    .bg(p.accent_soft)
+                                    .border_1()
+                                    .border_color(p.accent_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(L::Music).size(px(22.0)).text_color(p.accent)),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(if m.active {
-                                        format!("{} {}", m.artist, if m.album.is_empty() { String::new() } else { format!("· {}", m.album) })
-                                    } else {
-                                        "Play audio in Spotify, YouTube, or any Windows media app".into()
-                                    }),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.ink)
+                                            .child(if m.active {
+                                                truncate(&m.title, 28)
+                                            } else {
+                                                "Not Playing".into()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.ink_secondary)
+                                            .child(if m.active {
+                                                truncate(&m.artist, 30)
+                                            } else {
+                                                "Waiting for media".into()
+                                            }),
+                                    ),
                             ),
-                    ),
+                    )
+                    .when(m.active && m.playing, |el| el.child(self.audio_meter(p, 7))),
             )
             .child(
                 div()
@@ -729,145 +887,83 @@ impl IslandView {
                     .gap_1()
                     .child(
                         div()
+                            .id("m-seek")
                             .w_full()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(p.pill_bg)
-                            .child(div().h_full().w(relative(ratio)).rounded_full().bg(p.accent)),
+                            .py_1()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if v.rt.media.duration_secs > 1.0 {
+                                    let bar_left = (WINDOW_W - 372.0) * 0.5 + 16.0;
+                                    let bar_w: f32 = 372.0 - 16.0 - 8.0 - 26.0;
+                                    let frac = ((f32::from(ev.position.x) - bar_left) / bar_w.max(40.0)).clamp(0.0, 1.0);
+                                    let target = frac as f64 * v.rt.media.duration_secs;
+                                    v.rt.media.position_secs = target;
+                                    cx.notify();
+                                    std::thread::spawn(move || hi_win::media::send_media_action(MediaAction::Seek(target)));
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.0))
+                                    .rounded_full()
+                                    .bg(p.track_bg)
+                                    .child(div().h_full().w(relative(ratio)).rounded_full().bg(p.ink)),
+                            ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(pos)
-                            .child(dur),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(pill_btn("media-prev", "⏮ Prev", p, cx.listener(|_, _, _, _| {
-                        std::thread::spawn(|| hi_win::media::send_media_action(MediaAction::Prev));
-                    })))
-                    .child(pill_btn(
-                        "media-pp",
-                        if m.playing { "⏸ Pause" } else { "▶ Play" },
-                        p,
-                        cx.listener(|_, _, _, _| {
-                            std::thread::spawn(|| hi_win::media::send_media_action(MediaAction::PlayPause));
-                        }),
-                    ))
-                    .child(pill_btn("media-next", "Next ⏭", p, cx.listener(|_, _, _, _| {
-                        std::thread::spawn(|| hi_win::media::send_media_action(MediaAction::Next));
-                    }))),
-            )
-            .into_any_element()
-    }
-
-    fn render_inbox_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
-        let items: Vec<_> = self.rt.inbox.items.iter().take(5).cloned().collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .h_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(format!("Notification Inbox ({})", self.rt.inbox.items.len())),
-                    )
-                    .child(pill_btn("inbox-clear", "Clear All", p, cx.listener(|v, _, _, cx| {
-                        v.rt.inbox.clear();
-                        cx.notify();
-                    }))),
-            )
-            .child(if items.is_empty() {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("All caught up — incoming Windows notifications appear here.")
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .children(items.into_iter().map(|n| {
-                        let id = n.id;
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(10.0))
-                            .bg(p.card_bg)
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(format!("{} · {}", n.app_name, truncate(&n.title, 34))),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_secondary)
-                                            .child(truncate(&n.body, 52)),
-                                    ),
+                                    .text_xs()
+                                    .text_color(p.ink_muted)
+                                    .child(fmt_mmss(m.position_secs as u32)),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .child(relative_age(n.received_at)),
-                                    )
-                                    .child(pill_btn(
-                                        SharedString::from(format!("notif-rm-{id}")),
-                                        "×",
+                                    .child(icon_circle("m-prev", L::SkipBack, 30.0, 14.0, false, p, cx.listener(|_, _, _, _| {
+                                        std::thread::spawn(|| hi_win::media::send_media_action(MediaAction::Prev));
+                                    })))
+                                    .child(icon_circle(
+                                        "m-pp",
+                                        if m.playing { L::Pause } else { L::Play },
+                                        34.0,
+                                        15.0,
+                                        true,
                                         p,
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.rt.inbox.dismiss(id);
+                                        cx.listener(|v, _, _, cx| {
+                                            v.rt.media.playing = !v.rt.media.playing;
                                             cx.notify();
+                                            std::thread::spawn(|| hi_win::media::send_media_action(MediaAction::PlayPause));
                                         }),
-                                    )),
+                                    ))
+                                    .child(icon_circle("m-next", L::SkipForward, 30.0, 14.0, false, p, cx.listener(|_, _, _, _| {
+                                        std::thread::spawn(|| hi_win::media::send_media_action(MediaAction::Next));
+                                    }))),
                             )
-                    }))
-                    .into_any_element()
-            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.ink_muted)
+                                    .child(fmt_mmss(m.duration_secs as u32)),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 
-    fn render_focus_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_focus(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
         let f = &self.rt.focus;
-        let phase_label = match f.phase {
-            FocusPhase::Idle => format!("Ready · Session {} of {}", f.session_index, f.cycles),
-            FocusPhase::Work => format!("Focus · Session {} of {}", f.session_index, f.cycles),
+        let subtitle = match f.phase {
+            FocusPhase::Idle => format!("Session {} of {}", f.session_index, f.cycles),
+            FocusPhase::Work => format!("Focus · {} of {}", f.session_index, f.cycles),
             FocusPhase::ShortBreak => "Short Break".into(),
             FocusPhase::LongBreak => "Long Break".into(),
         };
@@ -877,7 +973,6 @@ impl IslandView {
             .flex_col()
             .justify_between()
             .h_full()
-            .gap_2()
             .child(
                 div()
                     .flex()
@@ -889,47 +984,62 @@ impl IslandView {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_2xl()
+                                    .text_3xl()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_primary)
+                                    .text_color(p.ink)
                                     .child(f.formatted_remaining()),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(format!("{phase_label} · {} done today", f.completed_today())),
-                            ),
+                            .child(div().text_xs().text_color(p.ink_secondary).child(subtitle)),
                     )
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap_2()
-                            .child(pill_btn(
-                                "focus-toggle",
-                                if f.running { "Pause" } else { "Start" },
+                            .child(icon_circle(
+                                "f-play",
+                                if f.running { L::Pause } else { L::Play },
+                                36.0,
+                                15.0,
+                                true,
                                 p,
                                 cx.listener(|v, _, _, cx| {
                                     v.rt.focus.toggle_start_pause();
                                     cx.notify();
                                 }),
                             ))
-                            .child(pill_btn("focus-skip", "Skip", p, cx.listener(|v, _, _, cx| {
-                                v.rt.focus.skip_phase();
-                                cx.notify();
-                            })))
-                            .child(pill_btn("focus-reset", "Reset", p, cx.listener(|v, _, _, cx| {
-                                v.rt.focus.reset();
-                                cx.notify();
-                            }))),
+                            .child(icon_circle(
+                                "f-skip",
+                                L::SkipForward,
+                                30.0,
+                                13.0,
+                                false,
+                                p,
+                                cx.listener(|v, _, _, cx| {
+                                    v.rt.focus.skip_phase();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(icon_circle(
+                                "f-reset",
+                                L::RotateCcw,
+                                30.0,
+                                13.0,
+                                false,
+                                p,
+                                cx.listener(|v, _, _, cx| {
+                                    v.rt.focus.reset();
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(
                 div()
                     .w_full()
-                    .h(px(6.0))
+                    .h(px(4.0))
                     .rounded_full()
-                    .bg(p.pill_bg)
+                    .bg(p.track_bg)
                     .child(div().h_full().w(relative(f.progress().clamp(0.0, 1.0))).rounded_full().bg(p.green)),
             )
             .child(
@@ -937,18 +1047,15 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(12.0))
-                    .bg(p.card_bg)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(pill_btn(
-                                "zen-toggle",
-                                if f.zen_active { "Zen: ON" } else { "Zen: OFF" },
+                            .gap_1p5()
+                            .child(soft_chip(
+                                "zen-on",
+                                if f.zen_active { "Zen On" } else { "Zen" },
+                                f.zen_active,
                                 p,
                                 cx.listener(|v, _, _, cx| {
                                     v.rt.focus.zen_active = !v.rt.focus.zen_active;
@@ -956,9 +1063,10 @@ impl IslandView {
                                     cx.notify();
                                 }),
                             ))
-                            .child(pill_btn(
+                            .child(soft_chip(
                                 "zen-dim",
-                                if f.dim_screen { "Dim: ON" } else { "Dim: OFF" },
+                                "Dim",
+                                f.dim_screen,
                                 p,
                                 cx.listener(|v, _, _, cx| {
                                     v.rt.focus.dim_screen = !v.rt.focus.dim_screen;
@@ -976,31 +1084,27 @@ impl IslandView {
                             .gap_1()
                             .children(
                                 [
-                                    (AmbientNoise::Off, "Mute"),
+                                    (AmbientNoise::Off, "Off"),
                                     (AmbientNoise::White, "White"),
                                     (AmbientNoise::Pink, "Pink"),
                                     (AmbientNoise::Brown, "Brown"),
                                 ]
                                 .into_iter()
-                                .map(|(noise, lbl)| {
-                                    let sel = f.noise == noise;
-                                    div()
-                                        .id(SharedString::from(format!("noise-{lbl}")))
-                                        .px_2()
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .bg(if sel { p.accent_soft } else { p.pill_bg })
-                                        .text_xs()
-                                        .text_color(if sel { p.accent } else { p.text_secondary })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            v.rt.focus.noise = noise;
-                                            v.rt.settings.zen_noise = noise;
+                                .map(|(n, lbl)| {
+                                    soft_chip(
+                                        SharedString::from(format!("zn-{lbl}")),
+                                        lbl,
+                                        f.noise == n,
+                                        p,
+                                        cx.listener(move |v, _, _, cx| {
+                                            v.rt.focus.noise = n;
+                                            v.rt.settings.zen_noise = n;
+                                            v.rt.focus.zen_active = n != AmbientNoise::Off;
                                             v.rt.sync_zen_outputs();
                                             v.save_settings();
                                             cx.notify();
-                                        }))
-                                        .child(lbl)
+                                        }),
+                                    )
                                 }),
                             ),
                     ),
@@ -1008,30 +1112,278 @@ impl IslandView {
             .into_any_element()
     }
 
-    fn render_clipboard_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
-        let items: Vec<_> = self.rt.clipboard.search("").into_iter().take(5).cloned().collect();
+    fn render_mixer(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+        let a = &self.rt.audio;
+        let apps: Vec<_> = a.app_sessions.iter().take(4).cloned().collect();
+        let master_pct = (a.master_volume * 100.0).round() as u32;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .h_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(icon_circle(
+                        "mx-mute",
+                        if a.master_muted { L::VolumeX } else { L::Volume2 },
+                        28.0,
+                        14.0,
+                        !a.master_muted,
+                        p,
+                        cx.listener(|v, _, _, cx| {
+                            v.rt.audio.master_muted = !v.rt.audio.master_muted;
+                            cx.notify();
+                            std::thread::spawn(hi_win::audio::toggle_master_mute);
+                        }),
+                    ))
+                    .child(self.master_volume_slider(a.master_volume, master_pct, p, cx))
+                    .child(icon_circle(
+                        "mx-mic",
+                        if a.mic_muted { L::MicOff } else { L::Mic },
+                        28.0,
+                        14.0,
+                        !a.mic_muted,
+                        p,
+                        cx.listener(|v, _, _, cx| {
+                            v.rt.audio.mic_muted = !v.rt.audio.mic_muted;
+                            cx.notify();
+                            std::thread::spawn(hi_win::audio::toggle_mic_mute);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .children(apps.into_iter().map(|s| {
+                        let pid = s.pid;
+                        let vol = s.volume;
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .text_xs()
+                                    .text_color(p.ink_secondary)
+                                    .child(truncate(&s.name, 14)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("app-bar-{pid}")))
+                                    .flex_1()
+                                    .h(px(18.0))
+                                    .rounded_full()
+                                    .bg(p.track_bg)
+                                    .border_1()
+                                    .border_color(p.hairline)
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        v.dragging_app_pid = Some(pid);
+                                        let frac = app_slider_frac(f32::from(ev.position.x));
+                                        if let Some(sess) = v.rt.audio.app_sessions.iter_mut().find(|s| s.pid == pid) {
+                                            sess.volume = frac;
+                                        }
+                                        std::thread::spawn(move || hi_win::audio::set_app_volume(pid, frac));
+                                        cx.notify();
+                                    }))
+                                    .on_mouse_move(cx.listener(move |v, ev: &MouseMoveEvent, _, cx| {
+                                        if v.dragging_app_pid == Some(pid) && ev.pressed_button == Some(MouseButton::Left) {
+                                            let frac = app_slider_frac(f32::from(ev.position.x));
+                                            if let Some(sess) = v.rt.audio.app_sessions.iter_mut().find(|s| s.pid == pid) {
+                                                sess.volume = frac;
+                                            }
+                                            std::thread::spawn(move || hi_win::audio::set_app_volume(pid, frac));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| {
+                                        cx.stop_propagation();
+                                        v.dragging_app_pid = None;
+                                    }))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(vol.clamp(0.0, 1.0)))
+                                            .rounded_full()
+                                            .bg(p.accent_soft),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .text_xs()
+                                    .text_color(p.ink_muted)
+                                    .child(format!("{}%", (vol * 100.0).round() as u32)),
+                            )
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn master_volume_slider(
+        &self,
+        val: f32,
+        pct: u32,
+        p: &GlassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("mx-master")
+            .flex_1()
+            .h(px(28.0))
+            .rounded_full()
+            .bg(p.track_bg)
+            .border_1()
+            .border_color(p.lens_border)
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                v.dragging_master_vol = true;
+                let frac = master_slider_frac(f32::from(ev.position.x));
+                v.rt.audio.master_volume = frac;
+                v.rt.audio.master_muted = false;
+                log::info!("hyperisle master_vol -> {:.0}%", frac * 100.0);
+                std::thread::spawn(move || hi_win::audio::set_master_volume(frac));
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                if v.dragging_master_vol && ev.pressed_button == Some(MouseButton::Left) {
+                    let frac = master_slider_frac(f32::from(ev.position.x));
+                    v.rt.audio.master_volume = frac;
+                    std::thread::spawn(move || hi_win::audio::set_master_volume(frac));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| {
+                cx.stop_propagation();
+                v.dragging_master_vol = false;
+            }))
+            .relative()
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(val.clamp(0.0, 1.0)))
+                    .rounded_full()
+                    .bg(p.accent_soft),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.ink)
+                    .child("Master")
+                    .child(format!("{pct}%")),
+            )
+            .into_any_element()
+    }
+
+    fn render_inbox(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+        let items: Vec<_> = self.rt.inbox.items.iter().take(4).cloned().collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .h_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Inbox"))
+                    .when(!items.is_empty(), |el| {
+                        el.child(soft_chip("inb-clr", "Clear", false, p, cx.listener(|v, _, _, cx| {
+                            v.rt.inbox.clear();
+                            cx.notify();
+                        })))
+                    }),
+            )
+            .child(if items.is_empty() {
+                empty_state(L::Bell, "No notifications", p)
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(items.into_iter().map(|n| {
+                        let id = n.id;
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(10.0))
+                            .hover(|s| s.bg(p.lens_hover))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.ink)
+                                            .child(format!("{} · {}", n.app_name, truncate(&n.title, 28))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.ink_muted)
+                                            .child(truncate(&n.body, 42)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().text_xs().text_color(p.ink_muted).child(relative_age(n.received_at)))
+                                    .child(icon_circle(
+                                        SharedString::from(format!("nd-{id}")),
+                                        L::X,
+                                        22.0,
+                                        11.0,
+                                        false,
+                                        p,
+                                        cx.listener(move |v, _, _, cx| {
+                                            v.rt.inbox.dismiss(id);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                    }))
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_clipboard(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+        let items: Vec<_> = self.rt.clipboard.search("").into_iter().take(4).cloned().collect();
         div()
             .flex()
             .flex_col()
             .gap_1p5()
             .h_full()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .child(format!("Clipboard History ({}) · Click to copy", self.rt.clipboard.items.len())),
-            )
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Clipboard"))
             .child(if items.is_empty() {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Copy any text or files and they will appear here locally.")
-                    .into_any_element()
+                empty_state(L::Clipboard, "Clipboard history is empty", p)
             } else {
                 div()
                     .flex()
@@ -1040,7 +1392,7 @@ impl IslandView {
                     .children(items.into_iter().map(|c| {
                         let id = c.id.clone();
                         let id_rm = c.id.clone();
-                        let text_copy = c.text.clone();
+                        let cp = c.text.clone();
                         div()
                             .flex()
                             .items_center()
@@ -1048,37 +1400,45 @@ impl IslandView {
                             .px_2p5()
                             .py_1p5()
                             .rounded(px(10.0))
-                            .bg(p.card_bg)
-                            .hover(|s| s.bg(p.card_hover))
+                            .bg(p.lens_fill)
+                            .hover(|s| s.bg(p.lens_hover))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("clip-cp-{}", c.id)))
+                                    .id(SharedString::from(format!("cl-cp-{}", c.id)))
                                     .flex_1()
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(p.text_primary)
-                                    .on_click(cx.listener(move |_, _, _, _| {
-                                        hi_win::clipboard::write_clipboard_text(&text_copy);
+                                    .text_color(p.ink)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        hi_win::clipboard::write_clipboard_text(&cp);
+                                        log::info!("hyperisle clipboard copied");
                                     }))
-                                    .child(truncate(&c.text.replace('\n', " "), 46)),
+                                    .child(truncate(&c.text.replace('\n', " "), 38)),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(pill_btn(
-                                        SharedString::from(format!("clip-pin-{id}")),
-                                        if c.pinned { "★" } else { "☆" },
+                                    .child(icon_circle(
+                                        SharedString::from(format!("cl-p-{id}")),
+                                        L::Pin,
+                                        22.0,
+                                        11.0,
+                                        c.pinned,
                                         p,
                                         cx.listener(move |v, _, _, cx| {
                                             v.rt.clipboard.toggle_pin(&id);
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(pill_btn(
-                                        SharedString::from(format!("clip-rm-{id_rm}")),
-                                        "×",
+                                    .child(icon_circle(
+                                        SharedString::from(format!("cl-d-{id_rm}")),
+                                        L::Trash,
+                                        22.0,
+                                        11.0,
+                                        false,
                                         p,
                                         cx.listener(move |v, _, _, cx| {
                                             v.rt.clipboard.remove(&id_rm);
@@ -1092,109 +1452,85 @@ impl IslandView {
             .into_any_element()
     }
 
-    fn render_notes_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_notes(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
         let items: Vec<_> = self.rt.notes.ordered().into_iter().take(4).cloned().collect();
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1p5()
             .h_full()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(format!("Quick Notes ({})", self.rt.notes.items.len())),
-                    )
-                    .child(pill_btn(
-                        "note-from-clip",
-                        "+ Save Clipboard as Note",
-                        p,
-                        cx.listener(|v, _, _, cx| {
-                            if let Some(hi_win::clipboard::ClipboardPayload::Text(t)) =
-                                hi_win::clipboard::read_clipboard()
-                            {
-                                v.rt.notes.add(t);
-                            } else {
-                                v.rt.notes.add(format!(
-                                    "Quick note ({})",
-                                    Local::now().format("%H:%M")
-                                ));
-                            }
-                            cx.notify();
-                        }),
-                    )),
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Notes"))
+                    .child(soft_chip("nt-add", "+ From Clipboard", false, p, cx.listener(|v, _, _, cx| {
+                        if let Some(hi_win::clipboard::ClipboardPayload::Text(t)) = hi_win::clipboard::read_clipboard() {
+                            v.rt.notes.add(t);
+                        } else {
+                            v.rt.notes.add(format!("Note {}", Local::now().format("%H:%M")));
+                        }
+                        cx.notify();
+                    }))),
             )
             .child(if items.is_empty() {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Click '+ Save Clipboard as Note' to capture an auto-saved scratchpad note.")
-                    .into_any_element()
+                empty_state(L::FileText, "No saved notes", p)
             } else {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap_1()
                     .children(items.into_iter().map(|n| {
                         let id_p = n.id.clone();
                         let id_d = n.id.clone();
-                        let body_cp = n.body.clone();
+                        let cp = n.body.clone();
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .px_3()
+                            .px_2p5()
                             .py_1p5()
                             .rounded(px(10.0))
-                            .bg(p.card_bg)
+                            .bg(p.lens_fill)
+                            .hover(|s| s.bg(p.lens_hover))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("note-cp-{}", n.id)))
-                                    .flex()
-                                    .flex_col()
+                                    .id(SharedString::from(format!("nt-cp-{}", n.id)))
+                                    .flex_1()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |_, _, _, _| {
-                                        hi_win::clipboard::write_clipboard_text(&body_cp);
+                                    .text_xs()
+                                    .text_color(p.ink)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        hi_win::clipboard::write_clipboard_text(&cp);
+                                        log::info!("hyperisle note copied");
                                     }))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_primary)
-                                            .child(truncate(&n.body.replace('\n', " "), 44)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .child(format!("Edited {}", relative_age(n.updated_at))),
-                                    ),
+                                    .child(truncate(&n.body.replace('\n', " "), 36)),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .gap_1()
-                                    .child(pill_btn(
-                                        SharedString::from(format!("note-pin-{id_p}")),
-                                        if n.pinned { "★" } else { "☆" },
+                                    .child(icon_circle(
+                                        SharedString::from(format!("nt-p-{id_p}")),
+                                        L::Pin,
+                                        22.0,
+                                        11.0,
+                                        n.pinned,
                                         p,
                                         cx.listener(move |v, _, _, cx| {
                                             v.rt.notes.toggle_pin(&id_p);
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(pill_btn(
-                                        SharedString::from(format!("note-rm-{id_d}")),
-                                        "×",
+                                    .child(icon_circle(
+                                        SharedString::from(format!("nt-d-{id_d}")),
+                                        L::Trash,
+                                        22.0,
+                                        11.0,
+                                        false,
                                         p,
                                         cx.listener(move |v, _, _, cx| {
                                             v.rt.notes.remove(&id_d);
@@ -1208,178 +1544,39 @@ impl IslandView {
             .into_any_element()
     }
 
-    fn render_mixer_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
-        let a = &self.rt.audio;
-        let master_pct = (a.master_volume * 100.0).round() as u32;
-        let apps: Vec<_> = a.app_sessions.iter().take(4).cloned().collect();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .h_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(12.0))
-                    .bg(p.card_bg)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(format!("Master {master_pct}%")),
-                            )
-                            .child(pill_btn("vol-dn", "-", p, cx.listener(|v, _, _, _| {
-                                let next = (v.rt.audio.master_volume - 0.1).clamp(0.0, 1.0);
-                                std::thread::spawn(move || hi_win::audio::set_master_volume(next));
-                            })))
-                            .child(pill_btn("vol-up", "+", p, cx.listener(|v, _, _, _| {
-                                let next = (v.rt.audio.master_volume + 0.1).clamp(0.0, 1.0);
-                                std::thread::spawn(move || hi_win::audio::set_master_volume(next));
-                            }))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(pill_btn(
-                                "master-mute",
-                                if a.master_muted { "Unmute" } else { "Mute" },
-                                p,
-                                cx.listener(|_, _, _, _| {
-                                    std::thread::spawn(hi_win::audio::toggle_master_mute);
-                                }),
-                            ))
-                            .child(pill_btn(
-                                "mic-mute",
-                                if a.mic_muted { "Mic: OFF" } else { "Mic: ON" },
-                                p,
-                                cx.listener(|_, _, _, _| {
-                                    std::thread::spawn(hi_win::audio::toggle_mic_mute);
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(apps.into_iter().map(|s| {
-                        let pid = s.pid;
-                        let vol = s.volume;
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_3()
-                            .py_1()
-                            .rounded(px(10.0))
-                            .bg(p.card_bg)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_primary)
-                                    .child(truncate(&s.name, 22)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(pill_btn(
-                                        SharedString::from(format!("app-dn-{pid}")),
-                                        "-",
-                                        p,
-                                        cx.listener(move |_, _, _, _| {
-                                            std::thread::spawn(move || {
-                                                hi_win::audio::set_app_volume(pid, (vol - 0.1).clamp(0.0, 1.0));
-                                            });
-                                        }),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_secondary)
-                                            .child(format!("{}%", (vol * 100.0).round() as u32)),
-                                    )
-                                    .child(pill_btn(
-                                        SharedString::from(format!("app-up-{pid}")),
-                                        "+",
-                                        p,
-                                        cx.listener(move |_, _, _, _| {
-                                            std::thread::spawn(move || {
-                                                hi_win::audio::set_app_volume(pid, (vol + 0.1).clamp(0.0, 1.0));
-                                            });
-                                        }),
-                                    )),
-                            )
-                    })),
-            )
-            .into_any_element()
-    }
-
-    fn render_shelf_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_shelf(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
         let items: Vec<_> = self.rt.shelf.items.iter().take(4).cloned().collect();
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1p5()
             .h_full()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(format!("File Shelf ({}) · Rustyfiles Synced", self.rt.shelf.items.len())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1p5()
-                            .child(pill_btn("shelf-zip", "Quick Zip", p, cx.listener(|v, _, _, cx| {
-                                if let Some(dl) = dirs::download_dir() {
-                                    let out = dl.join(format!(
-                                        "HyperIsle-Shelf-{}.zip",
-                                        Local::now().format("%Y%m%d-%H%M%S")
-                                    ));
-                                    if let Ok(n) = v.rt.shelf.quick_zip(&out) {
-                                        v.rt.status_banner = Some(format!("Zipped {n} file(s) to {}", out.display()));
-                                        cx.notify();
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("File Shelf"))
+                    .when(!items.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(soft_chip("sh-zip", "Zip", false, p, cx.listener(|v, _, _, _| {
+                                    if let Some(dl) = dirs::download_dir() {
+                                        let out = dl.join(format!("HyperIsle-{}.zip", Local::now().format("%Y%m%d-%H%M%S")));
+                                        let _ = v.rt.shelf.quick_zip(&out);
                                     }
-                                }
-                            })))
-                            .child(pill_btn("shelf-clear", "Clear", p, cx.listener(|v, _, _, cx| {
-                                v.rt.shelf.clear();
-                                cx.notify();
-                            }))),
-                    ),
+                                })))
+                                .child(soft_chip("sh-clr", "Clear", false, p, cx.listener(|v, _, _, cx| {
+                                    v.rt.shelf.clear();
+                                    cx.notify();
+                                }))),
+                        )
+                    }),
             )
             .child(if items.is_empty() {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Right-click files in Rustyfiles -> 'Send to HyperIsle Shelf' to stash them here.")
-                    .into_any_element()
+                empty_state(L::FolderOpen, "Shelf is empty", p)
             } else {
                 div()
                     .flex()
@@ -1392,43 +1589,43 @@ impl IslandView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .px_3()
+                            .px_2p5()
                             .py_1p5()
                             .rounded(px(10.0))
-                            .bg(p.card_bg)
+                            .bg(p.lens_fill)
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Icon::new(L::FolderOpen).size(px(13.0)).text_color(p.ink_secondary))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(truncate(&it.name, 36)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .child(if it.is_dir { "Folder".into() } else { format_bytes(it.size_bytes) }),
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().text_xs().text_color(p.ink).child(truncate(&it.name, 28)))
+                                            .child(div().text_xs().text_color(p.ink_muted).child(if it.is_dir { "Folder".into() } else { format_bytes(it.size_bytes) })),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .gap_1()
-                                    .child(pill_btn(
-                                        SharedString::from(format!("sh-open-{}", it.name)),
-                                        "Open",
+                                    .child(icon_circle(
+                                        SharedString::from(format!("sho-{}", it.name)),
+                                        L::ExternalLink,
+                                        22.0,
+                                        11.0,
+                                        false,
                                         p,
-                                        cx.listener(move |_, _, _, _| {
-                                            hi_win::system::shell_open(&open_p);
-                                        }),
+                                        cx.listener(move |_, _, _, _| hi_win::system::shell_open(&open_p)),
                                     ))
-                                    .child(pill_btn(
-                                        SharedString::from(format!("sh-rm-{}", it.name)),
-                                        "×",
+                                    .child(icon_circle(
+                                        SharedString::from(format!("shr-{}", it.name)),
+                                        L::X,
+                                        22.0,
+                                        11.0,
+                                        false,
                                         p,
                                         cx.listener(move |v, _, _, cx| {
                                             v.rt.shelf.remove(&rm_p);
@@ -1442,30 +1639,16 @@ impl IslandView {
             .into_any_element()
     }
 
-    fn render_agents_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_agents(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
         let sessions = self.rt.hub.sessions();
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1p5()
             .h_full()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .child(format!("Coding Agents ({}) · Pipe: HyperIsle.AgentEvents.v1", sessions.len())),
-            )
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.ink_secondary).child("Agents"))
             .child(if sessions.is_empty() {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Connect Claude Code, Codex, Cursor, or Antigravity via HyperIsle named pipes or RPC.")
-                    .into_any_element()
+                empty_state(L::Terminal, "No active agent sessions", p)
             } else {
                 div()
                     .flex()
@@ -1478,7 +1661,7 @@ impl IslandView {
                             AgentStatus::Error => p.red,
                             _ => p.green,
                         };
-                        let question = s.pending_question.clone();
+                        let q = s.pending_question.clone();
                         div()
                             .flex()
                             .flex_col()
@@ -1486,7 +1669,7 @@ impl IslandView {
                             .px_3()
                             .py_2()
                             .rounded(px(12.0))
-                            .bg(p.card_bg)
+                            .bg(p.lens_fill)
                             .child(
                                 div()
                                     .flex()
@@ -1497,38 +1680,27 @@ impl IslandView {
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text_primary)
-                                                    .child(format!("{} · {}", s.kind.display_name(), truncate(&s.detail, 32))),
-                                            ),
+                                            .child(div().size(px(7.0)).rounded_full().bg(dot))
+                                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.ink).child(format!("{} · {}", s.kind.display_name(), truncate(&s.detail, 26)))),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .child(relative_age(s.updated_at)),
-                                    ),
+                                    .child(div().text_xs().text_color(p.ink_muted).child(relative_age(s.updated_at))),
                             )
-                            .when_some(question, |el, q| {
-                                let ask_id = q.ask_id.clone();
+                            .when_some(q, |el, q| {
+                                let aid = q.ask_id.clone();
                                 el.child(
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .children(q.options.into_iter().map(|opt| {
-                                            let aid = ask_id.clone();
+                                            let a = aid.clone();
                                             let ans = opt.clone();
-                                            pill_btn(
-                                                SharedString::from(format!("ask-{aid}-{opt}")),
+                                            soft_chip(
+                                                SharedString::from(format!("ag-{a}-{opt}")),
                                                 opt,
+                                                true,
                                                 p,
                                                 cx.listener(move |v, _, _, cx| {
-                                                    v.rt.hub.answer_question(&aid, ans.clone());
+                                                    v.rt.hub.answer_question(&a, ans.clone());
                                                     cx.notify();
                                                 }),
                                             )
@@ -1541,22 +1713,14 @@ impl IslandView {
             .into_any_element()
     }
 
-    fn render_clock_widget(&self, p: &GlassPalette) -> AnyElement {
+    fn render_clock(&self, p: &GlassPalette) -> AnyElement {
         let now_local = Local::now();
         let now_utc = Utc::now();
-        let batt = self
-            .rt
-            .pulse
-            .battery_percent
-            .map(|b| format!(" · Battery {b}%{}", if self.rt.pulse.charging { " ⚡" } else { "" }))
-            .unwrap_or_default();
-
         div()
             .flex()
             .flex_col()
             .justify_between()
             .h_full()
-            .gap_3()
             .child(
                 div()
                     .flex()
@@ -1564,15 +1728,15 @@ impl IslandView {
                     .justify_between()
                     .child(
                         div()
-                            .text_2xl()
+                            .text_3xl()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_primary)
-                            .child(now_local.format("%H:%M:%S").to_string()),
+                            .text_color(p.ink)
+                            .child(now_local.format("%H:%M").to_string()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(p.text_secondary)
+                            .text_color(p.ink_secondary)
                             .child(now_local.format("%A, %b %d").to_string()),
                     ),
             )
@@ -1584,57 +1748,56 @@ impl IslandView {
                     .children(self.rt.settings.world_clocks.iter().take(4).map(|z| {
                         let offset = FixedOffset::east_opt(z.offset_minutes * 60)
                             .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-                        let ztime = now_utc.with_timezone(&offset).format("%H:%M").to_string();
+                        let dt = now_utc.with_timezone(&offset);
+                        let ztime = dt.format("%H:%M").to_string();
+                        let hour = dt.format("%H").to_string().parse::<u32>().unwrap_or(12);
+                        let is_day = (6..18).contains(&hour);
                         div()
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .p_2()
-                            .rounded(px(10.0))
-                            .bg(p.card_bg)
-                            .child(div().text_xs().text_color(p.text_muted).child(z.label.clone()))
+                            .gap(px(2.0))
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(12.0))
+                            .bg(p.lens_fill)
+                            .border_1()
+                            .border_color(p.hairline)
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .child(ztime),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_xs().text_color(p.ink_muted).child(z.label.clone()))
+                                    .child(
+                                        Icon::new(if is_day { L::Sun } else { L::Moon })
+                                            .size(px(11.0))
+                                            .text_color(if is_day { p.amber } else { p.accent }),
+                                    ),
                             )
-                            .child(div().text_xs().text_color(p.text_secondary).child(z.abbr.clone()))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(ztime))
                     })),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_1p5()
-                    .rounded(px(10.0))
-                    .bg(p.card_bg)
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .child(format!(
-                        "System Pulse: CPU {}% · RAM {}%{batt}",
-                        self.rt.pulse.cpu_percent, self.rt.pulse.ram_percent
-                    )),
             )
             .into_any_element()
     }
 
-    fn render_settings_widget(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.rt.settings;
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1p5()
             .h_full()
             .child(setting_row(
-                "Shape (drag notch up/down to morph)",
+                "Shape",
                 p,
-                pill_btn(
-                    "cfg-shape",
+                soft_chip(
+                    "cfg-sh",
                     match s.shape {
                         IslandShape::Notch => "Notch",
-                        IslandShape::Floating => "Floating Island",
+                        IslandShape::Floating => "Floating",
                     },
+                    true,
                     p,
                     cx.listener(|v, _, _, cx| {
                         v.rt.settings.shape = match v.rt.settings.shape {
@@ -1647,11 +1810,12 @@ impl IslandView {
                 ),
             ))
             .child(setting_row(
-                "HyperGlass Sync with Rustyfiles",
+                "Rustyfiles Glass Sync",
                 p,
-                pill_btn(
-                    "cfg-sync",
-                    if s.sync_rustyfiles_glass { "Synced" } else { "Custom" },
+                soft_chip(
+                    "cfg-sy",
+                    if s.sync_rustyfiles_glass { "On" } else { "Off" },
+                    s.sync_rustyfiles_glass,
                     p,
                     cx.listener(|v, _, _, cx| {
                         v.rt.settings.sync_rustyfiles_glass = !v.rt.settings.sync_rustyfiles_glass;
@@ -1664,28 +1828,15 @@ impl IslandView {
                 ),
             ))
             .child(setting_row(
-                "Fullscreen Auto-Tuck (games & video)",
+                "Auto-Tuck in Fullscreen",
                 p,
-                pill_btn(
-                    "cfg-tuck",
-                    if s.tuck_in_fullscreen { "Enabled" } else { "Off" },
+                soft_chip(
+                    "cfg-tk",
+                    if s.tuck_in_fullscreen { "On" } else { "Off" },
+                    s.tuck_in_fullscreen,
                     p,
                     cx.listener(|v, _, _, cx| {
                         v.rt.settings.tuck_in_fullscreen = !v.rt.settings.tuck_in_fullscreen;
-                        v.save_settings();
-                        cx.notify();
-                    }),
-                ),
-            ))
-            .child(setting_row(
-                "Compact Pill System Pulse",
-                p,
-                pill_btn(
-                    "cfg-pulse",
-                    if s.show_system_pulse { "Shown" } else { "Hidden" },
-                    p,
-                    cx.listener(|v, _, _, cx| {
-                        v.rt.settings.show_system_pulse = !v.rt.settings.show_system_pulse;
                         v.save_settings();
                         cx.notify();
                     }),
@@ -1700,7 +1851,8 @@ impl Render for IslandView {
         let dark = self.effective_dark();
         let p = GlassPalette::for_mode(dark);
         let glass_live = self.rt.settings.glass_enabled && hi_glass::state(self.hwnd) == GlassState::Running;
-        let bg = if glass_live { p.surface_wash } else { p.surface_fallback };
+        // Completely clear over live HyperGlass so the D3D11 concave-ear liquid glass IS the shape
+        let bg: Hsla = if glass_live { rgba(0x00000000).into() } else { p.surface_fallback };
 
         let w = self.rt.motion.width.value;
         let h = self.rt.motion.height.value;
@@ -1715,9 +1867,9 @@ impl Render for IslandView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().w(px(36.0)).h(px(3.0)).rounded_full().bg(p.text_muted))
+                .child(div().w(px(30.0)).h(px(3.0)).rounded_full().bg(p.ink_muted))
                 .into_any_element(),
-            IslandPose::Compact => self.render_compact(&p, cx),
+            IslandPose::Compact => self.render_compact(&p),
             IslandPose::Expanded => self.render_expanded(&p, cx),
         };
 
@@ -1734,8 +1886,7 @@ impl Render for IslandView {
                     .w(px(w))
                     .h(px(h))
                     .bg(bg)
-                    .border_1()
-                    .border_color(p.border_hairline)
+                    .when(!glass_live, |el| el.border_1().border_color(p.hairline))
                     .rounded_tl(px(notch_top_r))
                     .rounded_tr(px(notch_top_r))
                     .rounded_bl(px(r))
@@ -1743,15 +1894,33 @@ impl Render for IslandView {
                     .overflow_hidden()
                     .on_hover(cx.listener(|v, hovered, _, cx| {
                         v.hovered = *hovered;
-                        if *hovered && v.rt.pose == IslandPose::Tucked {
-                            v.rt.pose = IslandPose::Compact;
+                        if *hovered {
+                            v.unhovered_at = None;
+                            if v.rt.pose == IslandPose::Tucked {
+                                v.rt.pose = IslandPose::Compact;
+                            }
+                        } else if v.rt.pose == IslandPose::Expanded {
+                            v.unhovered_at = Some(Instant::now());
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                        v.drag_start_y = Some(f32::from(ev.position.y));
+                        v.drag_current_dy = 0.0;
+                        v.pressing = true;
+                        cx.notify();
+                    }))
+                    .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                        if let Some(start_y) = v.drag_start_y {
+                            v.drag_current_dy = f32::from(ev.position.y) - start_y;
                             cx.notify();
                         }
                     }))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, _| {
-                        v.drag_start_y = Some(f32::from(ev.position.y));
-                    }))
                     .on_mouse_up(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| {
+                        v.pressing = false;
+                        v.dragging_master_vol = false;
+                        v.dragging_app_pid = None;
+                        v.drag_current_dy = 0.0;
                         if let Some(start_y) = v.drag_start_y.take() {
                             let dy = f32::from(ev.position.y) - start_y;
                             if dy.abs() > 16.0 {
@@ -1776,8 +1945,22 @@ impl Render for IslandView {
                     }))
                     .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
                         let dy = f32::from(ev.delta.pixel_delta(px(16.0)).y);
-                        if dy.abs() > 0.5 {
-                            v.rt.active_tab = v.rt.active_tab.cycle(if dy < 0.0 { 1 } else { -1 });
+                        if dy.abs() < 0.25 {
+                            return;
+                        }
+                        v.unhovered_at = None;
+                        // Accumulate smooth-scroll / trackpad deltas and enforce a 200ms detent cooldown
+                        if v.last_scroll_switch.elapsed() < Duration::from_millis(200) {
+                            return;
+                        }
+                        v.scroll_accum += dy;
+                        if v.scroll_accum.abs() >= 12.0 {
+                            let step = if v.scroll_accum < 0.0 { 1 } else { -1 };
+                            v.scroll_accum = 0.0;
+                            v.last_scroll_switch = Instant::now();
+                            let next = v.rt.active_tab.cycle(step);
+                            v.switch_tab(next, step as f32);
+                            log::info!("hyperisle scroll -> {:?}", v.rt.active_tab);
                             if v.rt.pose == IslandPose::Compact {
                                 v.rt.pose = IslandPose::Expanded;
                             }
@@ -1789,27 +1972,88 @@ impl Render for IslandView {
     }
 }
 
-fn pill_btn(
+fn icon_circle(
+    id: impl Into<ElementId>,
+    icon: L,
+    size_px: f32,
+    icon_px: f32,
+    active: bool,
+    p: &GlassPalette,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .size(px(size_px))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if active { p.accent_soft } else { p.lens_fill })
+        .border_1()
+        .border_color(if active { p.accent_border } else { p.lens_border })
+        .hover(|s| s.bg(p.lens_hover))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+            cx.stop_propagation();
+            on_press(ev, w, cx);
+        })
+        .child(Icon::new(icon).size(px(icon_px)).text_color(if active { p.accent } else { p.ink_secondary }))
+        .into_any_element()
+}
+
+fn soft_chip(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
+    active: bool,
     p: &GlassPalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
         .px_2p5()
         .py(px(4.0))
         .rounded_full()
-        .bg(p.pill_bg)
-        .hover(|s| s.bg(p.pill_active))
+        .bg(if active { p.accent_soft } else { p.lens_fill })
         .border_1()
-        .border_color(p.border_hairline)
+        .border_color(if active { p.accent_border } else { p.lens_border })
+        .hover(|s| s.bg(p.lens_hover))
         .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(p.text_primary)
+        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+        .text_color(if active { p.accent } else { p.ink_secondary })
         .cursor_pointer()
-        .on_click(on_click)
+        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+            cx.stop_propagation();
+            on_press(ev, w, cx);
+        })
         .child(label.into())
+        .into_any_element()
+}
+
+/// Maps a window-relative X coordinate onto [0.0, 1.0] for the Master volume bar in Mixer (388px wide).
+fn master_slider_frac(win_x: f32) -> f32 {
+    // Mixer pill is centered in WINDOW_W (480px): left = 46px, pl_4 = 16px, mute btn = 28px, gap = 10px -> bar starts at ~100px, width ~258px
+    let bar_left = (WINDOW_W - 388.0) * 0.5 + 16.0 + 28.0 + 10.0;
+    let bar_w: f32 = 388.0 - 16.0 - 8.0 - 26.0 - 28.0 - 10.0 - 28.0 - 10.0;
+    ((win_x - bar_left) / bar_w.max(40.0)).clamp(0.0, 1.0)
+}
+
+/// Maps a window-relative X coordinate onto [0.0, 1.0] for per-app volume bars in Mixer (388px wide).
+fn app_slider_frac(win_x: f32) -> f32 {
+    let bar_left = (WINDOW_W - 388.0) * 0.5 + 16.0 + 96.0 + 10.0;
+    let bar_w: f32 = 388.0 - 16.0 - 8.0 - 26.0 - 96.0 - 10.0 - 32.0 - 10.0;
+    ((win_x - bar_left) / bar_w.max(40.0)).clamp(0.0, 1.0)
+}
+
+fn empty_state(icon: L, label: &str, p: &GlassPalette) -> AnyElement {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(Icon::new(icon).size(px(22.0)).text_color(p.ink_muted))
+        .child(div().text_xs().text_color(p.ink_muted).child(label.to_string()))
         .into_any_element()
 }
 
@@ -1818,11 +2062,11 @@ fn setting_row(label: &str, p: &GlassPalette, control: AnyElement) -> AnyElement
         .flex()
         .items_center()
         .justify_between()
-        .px_3()
+        .px_2p5()
         .py_1p5()
         .rounded(px(10.0))
-        .bg(p.card_bg)
-        .child(div().text_xs().text_color(p.text_primary).child(label.to_string()))
+        .bg(p.lens_fill)
+        .child(div().text_xs().text_color(p.ink).child(label.to_string()))
         .child(control)
         .into_any_element()
 }

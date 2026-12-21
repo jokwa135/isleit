@@ -72,8 +72,9 @@ float4 PSDown(VSOut i) : SV_Target
     return float4(saturate(sum), 1.0);
 }
 
-// Signed distance to rounded box with independent top vs bottom corner radii
-// so Notch mode (uSub.z = 1) has flat top corners and smooth bottom corners.
+// Clean rounded-box SDF with independent top vs bottom corner radii:
+// - Floating (uSub.z = 0): full 360-degree liquid-glass capsule (rTop = rBottom).
+// - Notch (uSub.z = 1): flush top edge (rTop = 0) with smooth rounded bottom corners, zero seams.
 float sdIsland(float2 p, float2 b, float rBottom, float rTop)
 {
     float r = (p.y < 0.0) ? rTop : rBottom;
@@ -109,7 +110,7 @@ float4 PSGlass(VSOut i) : SV_Target
     float2 pCss = (winPx - centerPx) / s;
 
     float rBottom = min(uShape.z, min(uShape.x, uShape.y));
-    float rTop = lerp(rBottom, 2.0, saturate(uSub.z));
+    float rTop = lerp(rBottom, 0.0, saturate(uSub.z));
 
     float dist = sdIsland(pCss, uShape.xy, rBottom, rTop);
 

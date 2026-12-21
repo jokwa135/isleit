@@ -271,7 +271,7 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 7,
             "method": "hyperisle.shelfAdd",
-            "params": { "token": info.token, "paths": ["D:\\test.txt"] }
+            "params": { "token": info.token, "paths": ["sample.txt"] }
         })
         .to_string();
         let req = format!(

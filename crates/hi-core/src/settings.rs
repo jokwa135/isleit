@@ -77,7 +77,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            shape: IslandShape::Notch,
+            shape: IslandShape::Floating,
             allow_drag_reshape: true,
             tuck_in_fullscreen: true,
             hover_to_show_ms: 180,
@@ -114,7 +114,7 @@ impl Default for Settings {
                     offset_minutes: 0,
                 },
                 WorldClockZone {
-                    label: "New York".into(),
+                    label: "NYC".into(),
                     abbr: "EST".into(),
                     offset_minutes: -5 * 60,
                 },

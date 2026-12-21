@@ -137,7 +137,7 @@ fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>) {
         let timeout = if surfaces.is_empty() {
             Duration::from_millis(250)
         } else {
-            Duration::from_millis(16) // ~60 FPS liquid updates
+            Duration::from_millis(10) // High-refresh smooth tracking
         };
 
         match rx.recv_timeout(timeout) {
@@ -161,11 +161,12 @@ fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>) {
         let mut failed = Vec::new();
         for (&hwnd, (surf, opts)) in surfaces.iter_mut() {
             match gpu.render(surf, opts, &look) {
-                Ok(()) => {
+                Ok(true) => {
                     let mut st = SHARED.write();
                     st.states.insert(hwnd, GlassState::Running);
                     st.lumas.insert(hwnd, surf.luma);
                 }
+                Ok(false) => {}
                 Err(e) => {
                     log::warn!("hi-glass render failed for {hwnd:#x}: {e}");
                     failed.push((hwnd, e.to_string()));

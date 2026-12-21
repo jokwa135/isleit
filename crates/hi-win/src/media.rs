@@ -78,6 +78,12 @@ pub fn poll_media() -> MediaSnapshot {
 }
 
 pub fn send_media_action(action: MediaAction) {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return;
     };

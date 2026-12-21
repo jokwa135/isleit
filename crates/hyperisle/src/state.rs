@@ -116,7 +116,6 @@ pub struct IslandRuntime {
     pub bg_rx: Receiver<BgUpdate>,
     pub bg_tx: Sender<BgUpdate>,
     pub volume_hud_ticks: u32,
-    pub status_banner: Option<String>,
     pub last_master_vol: f32,
 }
 
@@ -153,31 +152,8 @@ impl IslandRuntime {
             bg_rx,
             bg_tx,
             volume_hud_ticks: 0,
-            status_banner: None,
             last_master_vol: -1.0,
         }
-    }
-
-    pub fn desired_compact_width(&self) -> f32 {
-        if !self.hub.activities().is_empty() {
-            return 340.0;
-        }
-        if self.hub.active_agent().is_some() {
-            return 320.0;
-        }
-        if self.volume_hud_ticks > 0 {
-            return 270.0;
-        }
-        if self.focus.running {
-            return 280.0;
-        }
-        if self.media.active && self.media.playing {
-            return 330.0;
-        }
-        if self.settings.show_system_pulse {
-            return 295.0;
-        }
-        240.0
     }
 
     pub fn sync_zen_outputs(&mut self) {

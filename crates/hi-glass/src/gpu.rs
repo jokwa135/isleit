@@ -35,11 +35,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     IDXGISwapChain1,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowRect, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows_core::Interface;
 
 use crate::{GlassOptions, LookParams};
@@ -77,12 +73,12 @@ pub struct GpuRenderer {
     desktop_copy: Option<ID3D11Texture2D>,
     desktop_srv: Option<ID3D11ShaderResourceView>,
     desktop_size: (u32, u32),
+    desktop_origin: (i32, i32),
     luma_staging: Option<ID3D11Texture2D>,
 }
 
 pub struct WindowSurface {
     pub hwnd: isize,
-    pub backdrop_hwnd: isize,
     pub swapchain: IDXGISwapChain1,
     pub rtv: ID3D11RenderTargetView,
     pub _target: IDCompositionTarget,
@@ -94,16 +90,7 @@ pub struct WindowSurface {
     pub region_srvs: Vec<ID3D11ShaderResourceView>,
     pub region_size: (u32, u32),
     pub luma: f32,
-}
-
-impl Drop for WindowSurface {
-    fn drop(&mut self) {
-        if self.backdrop_hwnd != 0 {
-            unsafe {
-                let _ = DestroyWindow(HWND(self.backdrop_hwnd as *mut _));
-            }
-        }
-    }
+    pub last_luma_read: std::time::Instant,
 }
 
 fn compile_shader(entry: &str, target: &str) -> Result<Vec<u8>> {
@@ -218,6 +205,7 @@ impl GpuRenderer {
                 desktop_copy: None,
                 desktop_srv: None,
                 desktop_size: (0, 0),
+                desktop_origin: (0, 0),
                 luma_staging: None,
             };
             let _ = renderer.init_duplication();
@@ -229,10 +217,32 @@ impl GpuRenderer {
         unsafe {
             let dxgi_dev: IDXGIDevice = self.device.cast()?;
             let adapter = dxgi_dev.GetAdapter()?;
-            let output = adapter.EnumOutputs(0)?;
+            // Pick the DXGI output whose DesktopCoordinates covers the primary monitor (0, 0)
+            // rather than blindly taking EnumOutputs(0) which may be a secondary monitor.
+            let mut chosen = None;
+            let mut origin = (0i32, 0i32);
+            let mut idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(idx) {
+                idx += 1;
+                if let Ok(desc) = output.GetDesc() {
+                    let r = desc.DesktopCoordinates;
+                    let is_primary = r.left <= 0 && r.right > 0 && r.top <= 0 && r.bottom > 0;
+                    if is_primary {
+                        chosen = Some(output);
+                        origin = (r.left, r.top);
+                        break;
+                    }
+                    if chosen.is_none() {
+                        chosen = Some(output);
+                        origin = (r.left, r.top);
+                    }
+                }
+            }
+            let output = chosen.ok_or_else(|| anyhow!("no DXGI output found"))?;
             let output1: IDXGIOutput1 = output.cast()?;
             let dupl = output1.DuplicateOutput(&self.device)?;
             self.dupl = Some(dupl);
+            self.desktop_origin = origin;
             Ok(())
         }
     }
@@ -258,51 +268,11 @@ impl GpuRenderer {
             let mut rtv = None;
             self.device.CreateRenderTargetView(&backbuf, None, Some(&mut rtv))?;
 
-            // Try attaching directly behind GPUI first (works when GPUI uses topmost=true).
-            // If GPUI already owns the non-topmost composition target, create a dedicated
-            // WS_EX_NOREDIRECTIONBITMAP click-through backdrop HWND positioned right behind GPUI.
-            let (backdrop_hwnd, target) = match self
+            // Same-HWND DirectComposition behind GPUI's topmost=true target (exact Rustyfiles composition model)
+            let target = self
                 .dcomp
                 .CreateTargetForHwnd(HWND(hwnd as *mut _), false)
-            {
-                Ok(t) => (0isize, t),
-                Err(_) => {
-                    let mut rect = RECT::default();
-                    let _ = GetWindowRect(HWND(hwnd as *mut _), &mut rect);
-                    let class: Vec<u16> = "Static\0".encode_utf16().collect();
-                    let ex = WS_EX_NOREDIRECTIONBITMAP
-                        | WS_EX_TRANSPARENT
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_NOACTIVATE;
-                    let bh = CreateWindowExW(
-                        ex,
-                        windows_core::PCWSTR(class.as_ptr()),
-                        None,
-                        WS_POPUP,
-                        rect.left,
-                        rect.top,
-                        (rect.right - rect.left).max(w as i32),
-                        (rect.bottom - rect.top).max(h as i32),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )?;
-                    crate::island_win::set_exclude_from_capture(bh.0 as isize, true);
-                    let _ = ShowWindow(bh, SW_SHOWNOACTIVATE);
-                    let _ = SetWindowPos(
-                        bh,
-                        Some(HWND(hwnd as *mut _)),
-                        rect.left,
-                        rect.top,
-                        (rect.right - rect.left).max(w as i32),
-                        (rect.bottom - rect.top).max(h as i32),
-                        SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                    );
-                    let t = self.dcomp.CreateTargetForHwnd(bh, false)?;
-                    (bh.0 as isize, t)
-                }
-            };
+                .context("CreateTargetForHwnd(topmost=false) failed")?;
             let visual = self.dcomp.CreateVisual()?;
             visual.SetContent(&swapchain)?;
             target.SetRoot(&visual)?;
@@ -310,7 +280,6 @@ impl GpuRenderer {
 
             Ok(WindowSurface {
                 hwnd,
-                backdrop_hwnd,
                 swapchain,
                 rtv: rtv.unwrap(),
                 _target: target,
@@ -322,6 +291,7 @@ impl GpuRenderer {
                 region_srvs: Vec::new(),
                 region_size: (0, 0),
                 luma: 0.25,
+                last_luma_read: std::time::Instant::now() - std::time::Duration::from_secs(1),
             })
         }
     }
@@ -346,6 +316,7 @@ impl GpuRenderer {
             self.device.CreateRenderTargetView(&backbuf, None, Some(&mut rtv))?;
             surf.rtv = rtv.unwrap();
             surf.size = (w, h);
+            let _ = self.dcomp.Commit();
         }
         Ok(())
     }
@@ -446,7 +417,8 @@ impl GpuRenderer {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
-            let hr = dupl.AcquireNextFrame(0, &mut info, &mut res);
+            let wait_ms = if self.desktop_srv.is_none() { 50 } else { 0 };
+            let hr = dupl.AcquireNextFrame(wait_ms, &mut info, &mut res);
             if let Err(e) = hr {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return self.desktop_srv.is_some();
@@ -509,21 +481,10 @@ impl GpuRenderer {
         }
     }
 
-    pub fn render(&mut self, surf: &mut WindowSurface, opts: &GlassOptions, look: &LookParams) -> Result<()> {
+    pub fn render(&mut self, surf: &mut WindowSurface, opts: &GlassOptions, look: &LookParams) -> Result<bool> {
         let mut rect = RECT::default();
         unsafe {
             let _ = GetWindowRect(HWND(surf.hwnd as *mut _), &mut rect);
-            if surf.backdrop_hwnd != 0 {
-                let _ = SetWindowPos(
-                    HWND(surf.backdrop_hwnd as *mut _),
-                    Some(HWND(surf.hwnd as *mut _)),
-                    rect.left,
-                    rect.top,
-                    (rect.right - rect.left).max(2),
-                    (rect.bottom - rect.top).max(2),
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
-            }
         }
         let win_w = (rect.right - rect.left).max(2) as u32;
         let win_h = (rect.bottom - rect.top).max(2) as u32;
@@ -531,7 +492,7 @@ impl GpuRenderer {
         self.ensure_region_pyramid(surf, win_w, win_h)?;
 
         let Some(desk_srv) = self.desktop_srv.clone() else {
-            return Ok(());
+            return Ok(false);
         };
 
         let scale = opts.scale.max(0.5);
@@ -541,15 +502,14 @@ impl GpuRenderer {
         let sub_x = (sx + sw * 0.5) - (win_w as f32 * 0.5);
         let sub_y = (sy + sh * 0.5) - (win_h as f32 * 0.5);
 
-        // Map LookParams (0.0..=1.0) to optical constants matching Rustyfiles' HyperGlass feel
-        let frost_sigma = 1.5 + look.frost.clamp(0.0, 1.0) * 18.0;
+        // Exact neutral Rustyfiles HyperGlass optics (pure neutral black/white tint, never blue)
+        let frost_sigma = look.frost.clamp(0.0, 1.0) * 20.0;
         let depth = 0.25 + look.refraction.clamp(0.0, 1.0) * 1.15;
-        let saturation = 0.8 + look.saturation.clamp(0.0, 1.0) * 0.9;
-        let tint_alpha = 0.08 + look.tint.clamp(0.0, 1.0) * 0.42;
-        let tint_rgb = if opts.dark {
-            [0.06, 0.07, 0.09]
+        let saturation = 1.0 + look.saturation.clamp(0.0, 1.0) * 1.25;
+        let (tint_rgb, tint_alpha, lum) = if opts.dark {
+            ([0.0, 0.0, 0.0], 0.05 + look.tint.clamp(0.0, 1.0) * 0.15, 1.0 - look.tint.clamp(0.0, 1.0) * 0.40)
         } else {
-            [0.95, 0.96, 0.98]
+            ([1.0, 1.0, 1.0], 0.35 + look.tint.clamp(0.0, 1.0) * 0.55, 1.0)
         };
 
         let mut cb = GlassCB {
@@ -560,15 +520,15 @@ impl GpuRenderer {
                 surf.region_size.1 as f32,
             ],
             u_reg: [
-                rect.left as f32,
-                rect.top as f32,
+                (rect.left - self.desktop_origin.0) as f32,
+                (rect.top - self.desktop_origin.1) as f32,
                 self.desktop_size.0.max(1) as f32,
                 self.desktop_size.1.max(1) as f32,
             ],
             u_shape: [half_w_css, half_h_css, opts.radius_css, scale],
-            u_optics: [depth, 0.28, 22.0, 1.04],
-            u_frost: [0.35 * look.refraction, frost_sigma, saturation, if opts.dark { 0.92 } else { 1.04 }],
-            u_rim: [1.06, if opts.dark { 0.34 } else { 0.55 }, 1.6, if opts.dark { 0.16 } else { 0.08 }],
+            u_optics: [depth, 0.26, 20.0, 1.03],
+            u_frost: [0.18 * look.refraction, frost_sigma, saturation, lum],
+            u_rim: [1.0, if opts.dark { 0.22 } else { 0.38 }, 1.2, if opts.dark { 0.10 } else { 0.05 }],
             u_shadow: [
                 -135.0,
                 opts.shadow.map_or(0.0, |s| s.opacity),
@@ -623,8 +583,11 @@ impl GpuRenderer {
                 self.ctx.Draw(3, 0);
             }
 
-            // Sample coarsest mip for adaptive luma
-            self.sample_luma(surf);
+            // Sample coarsest mip at most 4x/sec (never stall the GPU pipeline every animation frame)
+            if surf.last_luma_read.elapsed() >= std::time::Duration::from_millis(250) {
+                surf.last_luma_read = std::time::Instant::now();
+                self.sample_luma(surf);
+            }
 
             // Pass 3: HyperGlass composite onto DirectComposition swapchain
             let clear = [0.0f32, 0.0, 0.0, 0.0];
@@ -643,9 +606,10 @@ impl GpuRenderer {
 
             // Unbind SRVs to avoid D3D11 hazard warnings next frame
             self.ctx.PSSetShaderResources(0, Some(&[None]));
-            let _ = surf.swapchain.Present(1, Default::default());
+            // Present(0) avoids double-waiting on top of the engine tick so spring animations stay silky smooth
+            let _ = surf.swapchain.Present(0, Default::default());
         }
-        Ok(())
+        Ok(true)
     }
 
     fn sample_luma(&mut self, surf: &mut WindowSurface) {

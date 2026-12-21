@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromWindow, SetWindowRgn,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -162,9 +162,9 @@ pub fn set_visible(hwnd: isize, visible: bool) {
     }
 }
 
-/// Clips the window's hit-test region to the rounded pill rectangle so transparent
-/// shadow margins pass clicks through to underlying windows.
-pub fn set_hit_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32, radius_px: i32) {
+/// Clips the window's hit-test region to the visible pill/notch silhouette so every pixel
+/// outside passes mouse clicks straight through to underlying windows.
+pub fn set_hit_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32, radius_px: i32, is_notch: bool) {
     if hwnd == 0 || w <= 0 || h <= 0 {
         return;
     }
@@ -172,6 +172,14 @@ pub fn set_hit_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32, radius_px: i3
         let d = (radius_px * 2).min(w).min(h).max(2);
         let rgn = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, d, d);
         if !rgn.is_invalid() {
+            if is_notch && h > 4 {
+                // Keep top edge flush with exact width (zero protruding side flaps)
+                let top_rgn = CreateRectRgn(x, y, x + w + 1, y + (h / 2) + 1);
+                if !top_rgn.is_invalid() {
+                    let _ = CombineRgn(Some(rgn), Some(rgn), Some(top_rgn), RGN_OR);
+                    let _ = DeleteObject(top_rgn.into());
+                }
+            }
             // SetWindowRgn takes ownership of the region handle on success.
             let _ = SetWindowRgn(hwnd_of(hwnd), Some(rgn), true);
         }
@@ -181,6 +189,9 @@ pub fn set_hit_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32, radius_px: i3
 /// Excludes or includes this window from screen capture (used by DXGI capture mode).
 pub fn set_exclude_from_capture(hwnd: isize, exclude: bool) {
     if hwnd == 0 {
+        return;
+    }
+    if exclude && std::env::var_os("HYPERISLE_REVEAL").is_some() {
         return;
     }
     unsafe {
