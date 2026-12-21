@@ -809,6 +809,18 @@ impl SettingsView {
                 cx,
             ))
             .child(self.switch_row(
+                "bh-autohide",
+                "Auto-hide when idle",
+                s.auto_hide,
+                true,
+                p,
+                |v, _, _, cx| {
+                    v.settings.auto_hide = !v.settings.auto_hide;
+                    v.commit(cx);
+                },
+                cx,
+            ))
+            .child(self.switch_row(
                 "bh-fs",
                 "Hide in fullscreen",
                 s.tuck_in_fullscreen,

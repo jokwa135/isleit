@@ -58,6 +58,7 @@ fn default_true() -> bool {
 pub struct Settings {
     pub shape: IslandShape,
     pub allow_drag_reshape: bool,
+    pub auto_hide: bool,
     pub tuck_in_fullscreen: bool,
     pub start_with_windows: bool,
     pub hover_to_show_ms: u32,
@@ -128,10 +129,11 @@ impl Default for Settings {
         Self {
             shape: IslandShape::Floating,
             allow_drag_reshape: true,
+            auto_hide: true,
             tuck_in_fullscreen: true,
             start_with_windows: false,
             hover_to_show_ms: 180,
-            auto_rehide_secs: 6,
+            auto_rehide_secs: 3,
             per_app_tuck: HashMap::new(),
 
             sync_rustyfiles_glass: true,

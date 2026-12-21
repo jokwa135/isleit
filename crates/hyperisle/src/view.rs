@@ -57,6 +57,7 @@ pub struct IslandView {
     last_hit_rgn: (i32, i32, i32, i32, i32),
     manually_hidden: bool,
     fullscreen_tucked: bool,
+    last_active_at: Instant,
 }
 
 impl IslandView {
@@ -92,6 +93,7 @@ impl IslandView {
             last_hit_rgn: (0, 0, 0, 0, 0),
             manually_hidden: false,
             fullscreen_tucked: false,
+            last_active_at: Instant::now(),
         };
         view.attach_or_update_glass(cx);
 
@@ -172,7 +174,11 @@ impl IslandView {
         let th = self.rt.motion.height.target.max(h);
         let tgap = self.rt.motion.top_gap.target.min(top_gap);
         let tleft_css = (WINDOW_W - tw) * 0.5;
-        let pad = if self.rt.settings.silhouette_enabled { (10.0 * scale) as i32 } else { 1 };
+        let pad = if self.rt.settings.silhouette_enabled && self.rt.pose != IslandPose::Tucked {
+            (10.0 * scale) as i32
+        } else {
+            0
+        };
         let rgn = (
             (tleft_css * scale) as i32,
             (tgap * scale) as i32,
@@ -315,26 +321,39 @@ impl IslandView {
         {
             let (mon_l, mon_t, mon_w, _) = island_win::primary_monitor_rect();
             let scale = island_win::dpi_scale(self.hwnd);
-            let pill_w = (self.rt.motion.width.value * scale) as i32;
-            let pill_h = (self.rt.motion.height.value * scale) as i32;
-            let gap = (self.rt.motion.top_gap.value * scale) as i32;
-            let left = mon_l + (mon_w - pill_w) / 2 - 6;
-            let right = left + pill_w + 12;
-            let top = mon_t + gap - 4;
-            let bottom = top + pill_h + 10;
-            let inside = cx_px >= left && cx_px <= right && cy_px >= top && cy_px <= bottom;
-            if !inside && self.hovered {
+            let inside = if self.rt.pose == IslandPose::Tucked {
+                let trigger_w = (200.0 * scale) as i32;
+                let left = mon_l + (mon_w - trigger_w) / 2;
+                let right = left + trigger_w;
+                let top = mon_t;
+                let bottom = mon_t + (10.0 * scale) as i32;
+                cx_px >= left && cx_px <= right && cy_px >= top && cy_px <= bottom
+            } else {
+                let pill_w = (self.rt.motion.width.value * scale) as i32;
+                let pill_h = (self.rt.motion.height.value * scale) as i32;
+                let gap = (self.rt.motion.top_gap.value * scale) as i32;
+                let left = mon_l + (mon_w - pill_w) / 2 - 6;
+                let right = left + pill_w + 12;
+                let top = mon_t + gap - 4;
+                let bottom = top + pill_h + 10;
+                cx_px >= left && cx_px <= right && cy_px >= top && cy_px <= bottom
+            };
+            if inside {
+                self.last_active_at = Instant::now();
+                if self.rt.pose == IslandPose::Tucked && !self.manually_hidden {
+                    self.hovered = true;
+                    self.rt.pose = IslandPose::Compact;
+                    dirty = true;
+                }
+            } else if self.hovered {
                 self.hovered = false;
+                self.last_active_at = Instant::now();
                 if self.rt.pose == IslandPose::Expanded && self.unhovered_at.is_none() {
                     self.unhovered_at = Some(Instant::now());
                 }
                 dirty = true;
-            } else if !inside && self.rt.pose == IslandPose::Expanded && self.unhovered_at.is_none() {
+            } else if self.rt.pose == IslandPose::Expanded && self.unhovered_at.is_none() {
                 self.unhovered_at = Some(Instant::now());
-            } else if inside && self.rt.pose == IslandPose::Tucked && !self.manually_hidden {
-                self.hovered = true;
-                self.rt.pose = IslandPose::Compact;
-                dirty = true;
             }
         }
 
@@ -350,6 +369,20 @@ impl IslandView {
                 IslandPose::Compact
             };
             self.unhovered_at = None;
+            self.last_active_at = Instant::now();
+            dirty = true;
+        }
+
+        // Auto-hide smoothly into top edge when idle and not hovered
+        if self.rt.settings.auto_hide
+            && !self.manually_hidden
+            && !self.hovered
+            && self.rt.pose == IslandPose::Compact
+            && self.rt.volume_hud_ticks == 0
+            && self.last_active_at.elapsed()
+                >= Duration::from_secs(self.rt.settings.auto_rehide_secs.max(1) as u64)
+        {
+            self.rt.pose = IslandPose::Tucked;
             dirty = true;
         }
 
