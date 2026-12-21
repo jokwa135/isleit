@@ -76,7 +76,10 @@ pub struct Settings {
     pub opacity: f32,
     pub silhouette_enabled: bool,
     pub silhouette_color: String,
+    pub silhouette_intensity: f32,
     pub font_glow: bool,
+    pub font_glow_color: String,
+    pub font_glow_intensity: f32,
 
     // Focus & Zen
     pub focus_work_mins: u32,
@@ -142,7 +145,10 @@ impl Default for Settings {
             opacity: 1.0,
             silhouette_enabled: true,
             silhouette_color: "#D36468".into(),
+            silhouette_intensity: 0.75,
             font_glow: true,
+            font_glow_color: "#D36468".into(),
+            font_glow_intensity: 0.70,
 
             focus_work_mins: 25,
             focus_short_break_mins: 5,
@@ -259,17 +265,12 @@ impl Settings {
 
     /// Parses `silhouette_color` (`#RRGGBB`) into normalized `[r, g, b]` floats.
     pub fn silhouette_rgb(&self) -> [f32; 3] {
-        let hex = self.silhouette_color.trim().trim_start_matches('#');
-        if hex.len() >= 6
-            && let Ok(v) = u32::from_str_radix(&hex[..6], 16)
-        {
-            return [
-                ((v >> 16) & 0xFF) as f32 / 255.0,
-                ((v >> 8) & 0xFF) as f32 / 255.0,
-                (v & 0xFF) as f32 / 255.0,
-            ];
-        }
-        [0.83, 0.39, 0.41]
+        parse_rgb_f32(&self.silhouette_color)
+    }
+
+    /// Parses `font_glow_color` (`#RRGGBB`) into normalized `[r, g, b]` floats.
+    pub fn font_glow_rgb(&self) -> [f32; 3] {
+        parse_rgb_f32(&self.font_glow_color)
     }
 
     pub fn load(data_dir: &Path) -> Self {
@@ -422,6 +423,20 @@ impl Settings {
         }
         changed
     }
+}
+
+fn parse_rgb_f32(s: &str) -> [f32; 3] {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() >= 6
+        && let Ok(v) = u32::from_str_radix(&hex[..6], 16)
+    {
+        return [
+            ((v >> 16) & 0xFF) as f32 / 255.0,
+            ((v >> 8) & 0xFF) as f32 / 255.0,
+            (v & 0xFF) as f32 / 255.0,
+        ];
+    }
+    [0.83, 0.39, 0.41]
 }
 
 fn parse_rgba_hex(s: &str) -> Option<u32> {

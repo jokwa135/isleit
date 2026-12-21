@@ -14,11 +14,12 @@ use hi_glass::{GlassOptions, GlassState, LookParams, island_win};
 use crate::theme::GlassPalette;
 
 const WIN_W: f32 = 720.0;
-const WIN_H: f32 = 640.0;
+const WIN_H: f32 = 540.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
     Appearance,
+    Glow,
     Widgets,
     Behavior,
     Connections,
@@ -27,6 +28,7 @@ enum SettingsPage {
 impl SettingsPage {
     const ALL: &'static [Self] = &[
         Self::Appearance,
+        Self::Glow,
         Self::Widgets,
         Self::Behavior,
         Self::Connections,
@@ -35,6 +37,7 @@ impl SettingsPage {
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Glow => "Glow",
             Self::Widgets => "Widgets",
             Self::Behavior => "Behavior",
             Self::Connections => "Connections",
@@ -44,6 +47,7 @@ impl SettingsPage {
     fn icon(self) -> L {
         match self {
             Self::Appearance => L::Palette,
+            Self::Glow => L::Sparkles,
             Self::Widgets => L::LayoutGrid,
             Self::Behavior => L::SlidersHorizontal,
             Self::Connections => L::Link,
@@ -96,7 +100,7 @@ impl SettingsView {
             notch_factor: 0.0,
             opacity: 1.0,
             shadow: None,
-            silhouette_color: None,
+            silhouette_glow: None,
         };
         if !self.glass_attached {
             hi_glass::set_look(LookParams {
@@ -152,6 +156,17 @@ impl SettingsView {
                 let hex = hsl_to_hex(v * 360.0, 0.78, 0.62);
                 self.settings.silhouette_color = hex;
                 self.settings.silhouette_enabled = true;
+            }
+            "sil_intensity" => {
+                self.settings.silhouette_intensity = v;
+            }
+            "font_hue" => {
+                let hex = hsl_to_hex(v * 360.0, 0.78, 0.62);
+                self.settings.font_glow_color = hex;
+                self.settings.font_glow = true;
+            }
+            "font_intensity" => {
+                self.settings.font_glow_intensity = v;
             }
             _ => {}
         }
@@ -338,135 +353,10 @@ impl SettingsView {
             .child(
                 group_box(p)
                     .child(self.switch_row(
-                        "st-sil",
-                        "Color silhouette",
-                        s.silhouette_enabled,
-                        false,
-                        p,
-                        |v, _, _, cx| {
-                            v.settings.silhouette_enabled = !v.settings.silhouette_enabled;
-                            v.commit(cx);
-                        },
-                        cx,
-                    ))
-                    .when(s.silhouette_enabled, |el| {
-                        let swatches: [(&str, u32); 7] = [
-                            ("#D36468", 0xD36468FF),
-                            ("#F2D08F", 0xF2D08FFF),
-                            ("#4ADE80", 0x4ADE80FF),
-                            ("#60A5FA", 0x60A5FAFF),
-                            ("#A78BFA", 0xA78BFAFF),
-                            ("#F472B6", 0xF472B6FF),
-                            ("#FFFFFF", 0xFFFFFFFF),
-                        ];
-                        let [sr, sg, sb] = s.silhouette_rgb();
-                        let hue_frac = rgb_to_hue_frac(sr, sg, sb);
-                        let sil_col: Hsla = rgba(rgb_f32_to_u32(sr, sg, sb)).into();
-                        let track_w = 180.0f32;
-                        let thumb_w = 20.0f32;
-                        let thumb_left = (hue_frac * (track_w - thumb_w)).clamp(0.0, track_w - thumb_w);
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .h(px(46.0))
-                                .px_4()
-                                .border_t_1()
-                                .border_color(p.hairline)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .children(swatches.into_iter().map(|(hex, rgba_u32)| {
-                                            let active = s.silhouette_color.eq_ignore_ascii_case(hex);
-                                            let hex_s = hex.to_string();
-                                            div()
-                                                .id(SharedString::from(format!("sw-{hex}")))
-                                                .size(px(20.0))
-                                                .rounded_full()
-                                                .bg(rgba(rgba_u32))
-                                                .border_2()
-                                                .border_color(if active { p.ink } else { rgba(0x00000033).into() })
-                                                .cursor_pointer()
-                                                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
-                                                    v.settings.silhouette_color = hex_s.clone();
-                                                    v.commit(cx);
-                                                }))
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("sl-hue")
-                                        .relative()
-                                        .w(px(track_w))
-                                        .h(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
-                                            v.dragging_slider = Some("hue");
-                                            let frac = hue_slider_frac(f32::from(ev.position.x));
-                                            v.set_slider("hue", frac, cx);
-                                        }))
-                                        .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
-                                            if v.dragging_slider == Some("hue") && ev.pressed_button == Some(MouseButton::Left) {
-                                                let frac = hue_slider_frac(f32::from(ev.position.x));
-                                                v.set_slider("hue", frac, cx);
-                                            }
-                                        }))
-                                        .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| {
-                                            v.dragging_slider = None;
-                                        }))
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .h(px(4.0))
-                                                .rounded_full()
-                                                .bg(p.track_bg)
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .h_full()
-                                                        .w(px(thumb_left + thumb_w * 0.5))
-                                                        .rounded_full()
-                                                        .bg(sil_col),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(thumb_left))
-                                                .top(px(5.0))
-                                                .w(px(thumb_w))
-                                                .h(px(14.0))
-                                                .rounded_full()
-                                                .bg(sil_col)
-                                                .border_2()
-                                                .border_color(rgba(0xFFFFFFFF)),
-                                        ),
-                                ),
-                        )
-                    })
-                    .child(self.switch_row(
-                        "st-glow",
-                        "Font glow",
-                        s.font_glow,
-                        true,
-                        p,
-                        |v, _, _, cx| {
-                            v.settings.font_glow = !v.settings.font_glow;
-                            v.commit(cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.switch_row(
                         "st-rf-sync",
                         "Sync with Rustyfiles",
                         s.sync_rustyfiles_glass,
-                        true,
+                        false,
                         p,
                         |v, _, _, cx| {
                             v.settings.sync_rustyfiles_glass = !v.settings.sync_rustyfiles_glass;
@@ -489,6 +379,196 @@ impl SettingsView {
                         },
                         cx,
                     )),
+            )
+            .into_any_element()
+    }
+
+    fn color_picker_row(
+        &self,
+        prefix: &'static str,
+        hue_key: &'static str,
+        current_hex: &str,
+        rgb: [f32; 3],
+        p: &GlassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let swatches: [(&str, u32); 7] = [
+            ("#D36468", 0xD36468FF),
+            ("#F2D08F", 0xF2D08FFF),
+            ("#4ADE80", 0x4ADE80FF),
+            ("#60A5FA", 0x60A5FAFF),
+            ("#A78BFA", 0xA78BFAFF),
+            ("#F472B6", 0xF472B6FF),
+            ("#FFFFFF", 0xFFFFFFFF),
+        ];
+        let [sr, sg, sb] = rgb;
+        let hue_frac = rgb_to_hue_frac(sr, sg, sb);
+        let cur_col: Hsla = rgba(rgb_f32_to_u32(sr, sg, sb)).into();
+        let track_w = 180.0f32;
+        let thumb_w = 20.0f32;
+        let thumb_left = (hue_frac * (track_w - thumb_w)).clamp(0.0, track_w - thumb_w);
+        let is_font = hue_key == "font_hue";
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .h(px(46.0))
+            .px_4()
+            .border_t_1()
+            .border_color(p.hairline)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(swatches.into_iter().map(|(hex, rgba_u32)| {
+                        let active = current_hex.eq_ignore_ascii_case(hex);
+                        let hex_s = hex.to_string();
+                        div()
+                            .id(SharedString::from(format!("{prefix}-{hex}")))
+                            .size(px(20.0))
+                            .rounded_full()
+                            .bg(rgba(rgba_u32))
+                            .border_2()
+                            .border_color(if active { p.ink } else { rgba(0x00000033).into() })
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
+                                if is_font {
+                                    v.settings.font_glow_color = hex_s.clone();
+                                } else {
+                                    v.settings.silhouette_color = hex_s.clone();
+                                }
+                                v.commit(cx);
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("sl-{hue_key}")))
+                    .relative()
+                    .w(px(track_w))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        v.dragging_slider = Some(hue_key);
+                        let frac = hue_slider_frac(f32::from(ev.position.x));
+                        v.set_slider(hue_key, frac, cx);
+                    }))
+                    .on_mouse_move(cx.listener(move |v, ev: &MouseMoveEvent, _, cx| {
+                        if v.dragging_slider == Some(hue_key) && ev.pressed_button == Some(MouseButton::Left) {
+                            let frac = hue_slider_frac(f32::from(ev.position.x));
+                            v.set_slider(hue_key, frac, cx);
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| {
+                        v.dragging_slider = None;
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(p.track_bg)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(thumb_left + thumb_w * 0.5))
+                                    .rounded_full()
+                                    .bg(cur_col),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(thumb_left))
+                            .top(px(5.0))
+                            .w(px(thumb_w))
+                            .h(px(14.0))
+                            .rounded_full()
+                            .bg(cur_col)
+                            .border_2()
+                            .border_color(rgba(0xFFFFFFFF)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_glow(&self, p: &GlassPalette, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.settings;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            .child(
+                group_box(p)
+                    .child(self.switch_row(
+                        "st-sil",
+                        "Color silhouette",
+                        s.silhouette_enabled,
+                        false,
+                        p,
+                        |v, _, _, cx| {
+                            v.settings.silhouette_enabled = !v.settings.silhouette_enabled;
+                            v.commit(cx);
+                        },
+                        cx,
+                    ))
+                    .when(s.silhouette_enabled, |el| {
+                        el.child(self.color_picker_row(
+                            "sw-sil",
+                            "hue",
+                            &s.silhouette_color,
+                            s.silhouette_rgb(),
+                            p,
+                            cx,
+                        ))
+                        .child(self.slider_row(
+                            "sil_intensity",
+                            "Intensity",
+                            s.silhouette_intensity,
+                            true,
+                            p,
+                            cx,
+                        ))
+                    }),
+            )
+            .child(
+                group_box(p)
+                    .child(self.switch_row(
+                        "st-glow",
+                        "Font glow",
+                        s.font_glow,
+                        false,
+                        p,
+                        |v, _, _, cx| {
+                            v.settings.font_glow = !v.settings.font_glow;
+                            v.commit(cx);
+                        },
+                        cx,
+                    ))
+                    .when(s.font_glow, |el| {
+                        el.child(self.color_picker_row(
+                            "sw-font",
+                            "font_hue",
+                            &s.font_glow_color,
+                            s.font_glow_rgb(),
+                            p,
+                            cx,
+                        ))
+                        .child(self.slider_row(
+                            "font_intensity",
+                            "Intensity",
+                            s.font_glow_intensity,
+                            true,
+                            p,
+                            cx,
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -779,6 +859,7 @@ impl Render for SettingsView {
 
         let content = match self.page {
             SettingsPage::Appearance => self.render_appearance(&p, cx),
+            SettingsPage::Glow => self.render_glow(&p, cx),
             SettingsPage::Widgets => self.render_widgets(&p, cx),
             SettingsPage::Behavior => self.render_behavior(&p, cx),
             SettingsPage::Connections => self.render_connections(&p, cx),

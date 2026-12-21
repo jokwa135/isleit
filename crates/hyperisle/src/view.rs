@@ -207,11 +207,10 @@ impl IslandView {
                 0.0
             },
             shadow: Some(Shadow::SOFT),
-            silhouette_color: self
-                .rt
-                .settings
-                .silhouette_enabled
-                .then(|| self.rt.settings.silhouette_rgb()),
+            silhouette_glow: self.rt.settings.silhouette_enabled.then(|| {
+                let [r, g, b] = self.rt.settings.silhouette_rgb();
+                [r, g, b, self.rt.settings.silhouette_intensity]
+            }),
         };
 
         if !self.glass_attached && self.rt.settings.glass_enabled {
@@ -622,18 +621,13 @@ impl IslandView {
         let _ = self.rt.settings.save(&self.rt.data_dir);
     }
 
-    fn glow_color(&self, p: &GlassPalette) -> Hsla {
-        if self.rt.settings.silhouette_enabled {
-            let [r, g, b] = self.rt.settings.silhouette_rgb();
-            let rb = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
-            let gb = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
-            let bb = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
-            rgba((rb << 24) | (gb << 16) | (bb << 8) | 0x88).into()
-        } else {
-            let mut c = p.ink;
-            c.a = 0.42;
-            c
-        }
+    fn glow_color(&self, _p: &GlassPalette) -> Hsla {
+        let [r, g, b] = self.rt.settings.font_glow_rgb();
+        let rb = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let gb = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let bb = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let a = (self.rt.settings.font_glow_intensity.clamp(0.0, 1.0) * 220.0).round() as u32;
+        rgba((rb << 24) | (gb << 16) | (bb << 8) | a).into()
     }
 
     /// Renders crisp text with a luminous multi-layer halo when `font_glow` is enabled.
@@ -646,7 +640,8 @@ impl IslandView {
         p: &GlassPalette,
     ) -> AnyElement {
         let text: SharedString = text.into();
-        if !self.rt.settings.font_glow {
+        let intensity = self.rt.settings.font_glow_intensity.clamp(0.0, 1.0);
+        if !self.rt.settings.font_glow || intensity <= 0.01 {
             return div()
                 .text_size(px(size_px))
                 .font_weight(weight)
@@ -656,13 +651,14 @@ impl IslandView {
         }
         let glow = self.glow_color(p);
         let mut soft = glow;
-        soft.a = glow.a * 0.45;
+        soft.a = glow.a * 0.50;
+        let spread = 0.5 + intensity * 0.9;
         div()
             .relative()
             .child(
                 div()
                     .absolute()
-                    .left(px(-0.8))
+                    .left(px(-spread))
                     .top(px(0.0))
                     .text_size(px(size_px))
                     .font_weight(weight)
@@ -672,7 +668,7 @@ impl IslandView {
             .child(
                 div()
                     .absolute()
-                    .left(px(0.8))
+                    .left(px(spread))
                     .top(px(0.0))
                     .text_size(px(size_px))
                     .font_weight(weight)
@@ -683,7 +679,7 @@ impl IslandView {
                 div()
                     .absolute()
                     .left(px(0.0))
-                    .top(px(-0.8))
+                    .top(px(-spread))
                     .text_size(px(size_px))
                     .font_weight(weight)
                     .text_color(soft)
@@ -693,7 +689,7 @@ impl IslandView {
                 div()
                     .absolute()
                     .left(px(0.0))
-                    .top(px(0.8))
+                    .top(px(spread))
                     .text_size(px(size_px))
                     .font_weight(weight)
                     .text_color(glow)
