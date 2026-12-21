@@ -7,6 +7,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod components;
 mod settings_win;
 mod state;
 mod theme;

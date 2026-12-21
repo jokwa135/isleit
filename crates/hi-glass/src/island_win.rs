@@ -15,13 +15,20 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, HWND_TOPMOST,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_WNDPROC,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST,
+    IsIconic, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+};
+use windows_core::{PCWSTR, PWSTR, w};
 
 const MA_NOACTIVATE: isize = 3;
 
@@ -195,8 +202,103 @@ pub fn set_exclude_from_capture(hwnd: isize, exclude: bool) {
         return;
     }
     unsafe {
+        let h = hwnd_of(hwnd);
+        if exclude {
+            // Clear first so Windows 10 DWM always refreshes affinity cleanly after reveal transitions
+            let _ = SetWindowDisplayAffinity(h, WDA_NONE);
+        }
         let flag = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
-        let _ = SetWindowDisplayAffinity(hwnd_of(hwnd), flag);
+        let _ = SetWindowDisplayAffinity(h, flag);
+    }
+}
+
+fn is_snip_exe(exe: &str) -> bool {
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "snippingtool.exe"
+            | "screensketch.exe"
+            | "screenclippinghost.exe"
+            | "sharex.exe"
+            | "greenshot.exe"
+            | "lightshot.exe"
+            | "snipaste.exe"
+            | "flameshot.exe"
+    )
+}
+
+fn is_snip_class(cls: &str) -> bool {
+    matches!(
+        cls.to_ascii_lowercase().as_str(),
+        "microsoft-windows-snippertoolbar"
+            | "microsoft-windows-tablet-snippertoolbar"
+            | "microsoft-windows-snippercaptureform"
+            | "microsoft-windows-tablet-snippercaptureform"
+            | "screenclippinghost"
+    )
+}
+
+fn hwnd_basename(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            return None;
+        }
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(proc);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
+    }
+}
+
+fn is_visible_class(class: PCWSTR) -> bool {
+    unsafe {
+        match FindWindowW(class, PCWSTR::null()) {
+            Ok(h) if !h.is_invalid() => IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool(),
+            _ => false,
+        }
+    }
+}
+
+/// Detects active Windows screenshot tools (Snipping Tool, Win+Shift+S ScreenClippingHost,
+/// PrintScreen key, ShareX, Greenshot, Lightshot, Snipaste, Flameshot) so HyperGlass can
+/// freeze on its last presented frame and temporarily lift `WDA_EXCLUDEFROMCAPTURE`.
+pub fn is_screenshot_tool_active() -> bool {
+    unsafe {
+        // VK_SNAPSHOT (PrintScreen) pressed or toggled since last check
+        if (GetAsyncKeyState(0x2C) as u16 & 0x8001) != 0 {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let mut cbuf = [0u16; 128];
+            let n = GetClassNameW(fg, &mut cbuf);
+            if n > 0 && is_snip_class(&String::from_utf16_lossy(&cbuf[..n as usize])) {
+                return true;
+            }
+            if let Some(exe) = hwnd_basename(fg) {
+                if is_snip_exe(&exe) {
+                    return true;
+                }
+                if exe.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+                    && let Ok(child) = FindWindowExW(Some(fg), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null())
+                    && !child.is_invalid()
+                    && hwnd_basename(child).is_some_and(|c| is_snip_exe(&c))
+                {
+                    return true;
+                }
+            }
+        }
+        is_visible_class(w!("Microsoft-Windows-SnipperToolbar"))
+            || is_visible_class(w!("Microsoft-Windows-Tablet-SnipperToolbar"))
+            || is_visible_class(w!("Microsoft-Windows-SnipperCaptureForm"))
+            || is_visible_class(w!("Microsoft-Windows-Tablet-SnipperCaptureForm"))
+            || is_visible_class(w!("ScreenClippingHost"))
     }
 }
 

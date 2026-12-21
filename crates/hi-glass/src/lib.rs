@@ -8,7 +8,7 @@ pub mod island_win;
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, unbounded};
 use parking_lot::RwLock;
@@ -135,6 +135,8 @@ fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>) {
     let mut renderer: Option<gpu::GpuRenderer> = None;
     let mut surfaces: HashMap<isize, (gpu::WindowSurface, GlassOptions)> = HashMap::new();
     let mut look = SHARED.read().look;
+    let mut revealed = false;
+    let mut reveal_hold_until: Option<Instant> = None;
 
     loop {
         let timeout = if surfaces.is_empty() {
@@ -159,6 +161,30 @@ fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>) {
         let Some(ref mut gpu) = renderer else {
             continue;
         };
+
+        // Screenshot-safe freeze & reveal: when Snipping Tool / Win+Shift+S / PrintScreen / ShareX is active,
+        // freeze DXGI capture on the last presented glass frame and lift WDA_EXCLUDEFROMCAPTURE so HyperIsle
+        // stays 100% visible in screenshots with zero feedback.
+        let now = Instant::now();
+        let snip_now = island_win::is_screenshot_tool_active();
+        let want_reveal = if snip_now {
+            reveal_hold_until = Some(now + Duration::from_millis(900));
+            true
+        } else if revealed && reveal_hold_until.is_some_and(|t| now < t) {
+            true
+        } else {
+            reveal_hold_until = None;
+            false
+        };
+        if want_reveal != revealed {
+            revealed = want_reveal;
+            for &hwnd in surfaces.keys() {
+                island_win::set_exclude_from_capture(hwnd, !revealed);
+            }
+        }
+        if revealed {
+            continue;
+        }
 
         gpu.capture_desktop();
         let mut failed = Vec::new();

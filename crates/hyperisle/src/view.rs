@@ -734,6 +734,7 @@ impl IslandView {
         let intensity = self.rt.settings.font_glow_intensity.clamp(0.0, 1.0);
         if !self.rt.settings.font_glow || intensity <= 0.01 {
             return div()
+                .whitespace_nowrap()
                 .text_size(px(size_px))
                 .font_weight(weight)
                 .text_color(color)
@@ -746,11 +747,13 @@ impl IslandView {
         let spread = 0.5 + intensity * 0.9;
         div()
             .relative()
+            .whitespace_nowrap()
             .child(
                 div()
                     .absolute()
                     .left(px(-spread))
                     .top(px(0.0))
+                    .whitespace_nowrap()
                     .text_size(px(size_px))
                     .font_weight(weight)
                     .text_color(soft)
@@ -761,6 +764,7 @@ impl IslandView {
                     .absolute()
                     .left(px(spread))
                     .top(px(0.0))
+                    .whitespace_nowrap()
                     .text_size(px(size_px))
                     .font_weight(weight)
                     .text_color(soft)
@@ -771,6 +775,7 @@ impl IslandView {
                     .absolute()
                     .left(px(0.0))
                     .top(px(-spread))
+                    .whitespace_nowrap()
                     .text_size(px(size_px))
                     .font_weight(weight)
                     .text_color(soft)
@@ -781,6 +786,7 @@ impl IslandView {
                     .absolute()
                     .left(px(0.0))
                     .top(px(spread))
+                    .whitespace_nowrap()
                     .text_size(px(size_px))
                     .font_weight(weight)
                     .text_color(glow)
@@ -789,6 +795,7 @@ impl IslandView {
             .child(
                 div()
                     .relative()
+                    .whitespace_nowrap()
                     .text_size(px(size_px))
                     .font_weight(weight)
                     .text_color(color)
@@ -986,6 +993,7 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .child(crate::components::animated_clock_icon(14.0, p))
                     .child(self.glow_label(
                         now.format("%a %d").to_string(),
                         12.0,
@@ -1021,21 +1029,7 @@ impl IslandView {
     }
 
     fn audio_meter(&self, p: &GlassPalette, bars: usize) -> AnyElement {
-        div()
-            .flex()
-            .items_end()
-            .gap(px(2.5))
-            .h(px(14.0))
-            .children((0..bars).map(|i| {
-                let wave = ((self.anim_phase + i as f32 * 1.15).sin() * 0.5 + 0.5).clamp(0.18, 1.0);
-                let col = if i % 2 == 0 { p.accent } else { p.ink };
-                div()
-                    .w(px(2.5))
-                    .h(px(3.0 + wave * 11.0))
-                    .rounded_full()
-                    .bg(col)
-            }))
-            .into_any_element()
+        crate::components::spectrum_visualizer(self.anim_phase, self.rt.media.playing, bars, 14.0, p)
     }
 
     // ----------------------------------------------------------------------- Expanded Island (Seamless crossfade + glide + gliding dot pill)
@@ -1224,7 +1218,7 @@ impl IslandView {
                                     )),
                             ),
                     )
-                    .when(m.active && m.playing, |el| el.child(self.audio_meter(p, 7))),
+                    .child(crate::components::spectrum_visualizer(self.anim_phase, m.active && m.playing, 7, 16.0, p)),
             )
             .child(
                 div()
@@ -1329,19 +1323,30 @@ impl IslandView {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .child({
-                                let rem = f.formatted_remaining();
-                                let (mm, ss) = rem.split_once(':').unwrap_or((&rem, "00"));
-                                self.glow_clock_time(mm.to_string(), ss.to_string(), 30.0, FontWeight::BOLD, p.ink, p)
-                            })
-                            .child(self.glow_label(
-                                subtitle,
-                                12.0,
-                                FontWeight::NORMAL,
-                                p.ink_secondary,
+                            .items_center()
+                            .gap_2p5()
+                            .child(crate::components::focus_progress_ring(
+                                f.progress(),
+                                36.0,
                                 p,
-                            )),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child({
+                                        let rem = f.formatted_remaining();
+                                        let (mm, ss) = rem.split_once(':').unwrap_or((&rem, "00"));
+                                        self.glow_clock_time(mm.to_string(), ss.to_string(), 28.0, FontWeight::BOLD, p.ink, p)
+                                    })
+                                    .child(self.glow_label(
+                                        subtitle,
+                                        12.0,
+                                        FontWeight::NORMAL,
+                                        p.ink_secondary,
+                                        p,
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -1479,19 +1484,33 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .gap_2p5()
-                    .child(icon_circle(
-                        "mx-mute",
-                        if a.master_muted { L::VolumeX } else { L::Volume2 },
-                        28.0,
-                        14.0,
-                        !a.master_muted,
-                        p,
-                        cx.listener(|v, _, _, cx| {
-                            v.rt.audio.master_muted = !v.rt.audio.master_muted;
-                            cx.notify();
-                            std::thread::spawn(hi_win::audio::toggle_master_mute);
-                        }),
-                    ))
+                    .child(
+                        div()
+                            .id("mx-mute")
+                            .size(px(28.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(if !a.master_muted { p.accent_soft } else { p.lens_fill })
+                            .border_1()
+                            .border_color(if !a.master_muted { p.accent_border } else { p.lens_border })
+                            .hover(|s| s.bg(p.lens_hover))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, cx| {
+                                cx.stop_propagation();
+                                v.rt.audio.master_muted = !v.rt.audio.master_muted;
+                                cx.notify();
+                                std::thread::spawn(hi_win::audio::toggle_master_mute);
+                            }))
+                            .child(crate::components::animated_speaker_icon(
+                                a.master_volume,
+                                a.master_muted,
+                                self.clock_phase,
+                                16.0,
+                                p,
+                            )),
+                    )
                     .child(self.master_volume_slider(a.master_volume, master_pct, p, cx))
                     .child(icon_circle(
                         "mx-mic",
@@ -2092,23 +2111,34 @@ impl IslandView {
                             .child(
                                 div()
                                     .flex()
-                                    .items_baseline()
-                                    .gap_1()
-                                    .child(self.glow_clock_time(
-                                        now_local.format("%H").to_string(),
-                                        now_local.format("%M").to_string(),
-                                        30.0,
-                                        FontWeight::BOLD,
-                                        p.ink,
-                                        p,
-                                    ))
-                                    .child(self.glow_label(
-                                        now_local.format("%S").to_string(),
-                                        13.0,
-                                        FontWeight::MEDIUM,
-                                        p.ink_muted,
-                                        p,
-                                    )),
+                                    .items_center()
+                                    .gap_2()
+                                    .child(crate::components::animated_clock_icon(26.0, p))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_end()
+                                            .gap_1p5()
+                                            .child(self.glow_clock_time(
+                                                now_local.format("%H").to_string(),
+                                                now_local.format("%M").to_string(),
+                                                28.0,
+                                                FontWeight::BOLD,
+                                                p.ink,
+                                                p,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .pb(px(3.0))
+                                                    .child(self.glow_label(
+                                                        now_local.format("%S").to_string(),
+                                                        13.0,
+                                                        FontWeight::MEDIUM,
+                                                        p.ink_muted,
+                                                        p,
+                                                    )),
+                                            ),
+                                    ),
                             )
                             .child(self.glow_label(
                                 now_local.format("%A, %b %d").to_string(),
