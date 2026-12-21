@@ -641,7 +641,7 @@ impl IslandView {
         0.48 + 0.52 * wave
     }
 
-    /// Renders `HH:MM` or `MM:SS` with a living, smoothly blinking `:` separator (zero horizontal jitter).
+    /// Renders `HH:MM` or `MM:SS` with a living, smoothly blinking dual-dot hardware colon (perfectly centered, zero jitter).
     fn glow_clock_time(
         &self,
         left: impl Into<SharedString>,
@@ -651,16 +651,25 @@ impl IslandView {
         color: Hsla,
         p: &GlassPalette,
     ) -> AnyElement {
-        let mut colon_col = color;
-        colon_col.a *= self.colon_alpha();
+        let alpha = self.colon_alpha();
+        let dot_sz = (size_px * 0.16).clamp(2.0, 4.5);
+        let dot_gap = (size_px * 0.22).clamp(2.5, 6.5);
+        let colon_w = (size_px * 0.46).clamp(6.0, 14.0);
         div()
             .flex()
             .items_center()
             .child(self.glow_label(left, size_px, weight, color, p))
             .child(
                 div()
-                    .opacity(self.colon_alpha())
-                    .child(self.glow_label(":", size_px, weight, colon_col, p)),
+                    .w(px(colon_w))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(dot_gap))
+                    .opacity(alpha)
+                    .child(div().size(px(dot_sz)).rounded_full().bg(color))
+                    .child(div().size(px(dot_sz)).rounded_full().bg(color)),
             )
             .child(self.glow_label(right, size_px, weight, color, p))
             .into_any_element()
