@@ -168,19 +168,29 @@ impl IslandView {
         let th = self.rt.motion.height.target.max(h);
         let tgap = self.rt.motion.top_gap.target.min(top_gap);
         let tleft_css = (WINDOW_W - tw) * 0.5;
+        let pad = if self.rt.settings.silhouette_enabled { (10.0 * scale) as i32 } else { 1 };
         let rgn = (
             (tleft_css * scale) as i32,
             (tgap * scale) as i32,
             (tw * scale) as i32,
             (th * scale) as i32,
-            (self.rt.motion.corner_radius.target * scale) as i32,
+            (self.rt.motion.corner_radius.target * scale) as i32 + pad,
         );
         if rgn != self.last_hit_rgn {
             self.last_hit_rgn = rgn;
             let hwnd = self.hwnd;
             let is_notch = self.rt.motion.notch_factor.target > 0.5;
+            let top_pad = if is_notch { 0 } else { pad };
             cx.spawn(async move |_, _| {
-                island_win::set_hit_region(hwnd, (rgn.0 - 1).max(0), rgn.1.max(0), rgn.2 + 2, rgn.3 + 2, rgn.4 + 1, is_notch);
+                island_win::set_hit_region(
+                    hwnd,
+                    (rgn.0 - pad).max(0),
+                    (rgn.1 - top_pad).max(0),
+                    rgn.2 + pad * 2,
+                    rgn.3 + top_pad + pad,
+                    rgn.4,
+                    is_notch,
+                );
             })
             .detach();
         }
@@ -197,6 +207,11 @@ impl IslandView {
                 0.0
             },
             shadow: Some(Shadow::SOFT),
+            silhouette_color: self
+                .rt
+                .settings
+                .silhouette_enabled
+                .then(|| self.rt.settings.silhouette_rgb()),
         };
 
         if !self.glass_attached && self.rt.settings.glass_enabled {
@@ -607,6 +622,94 @@ impl IslandView {
         let _ = self.rt.settings.save(&self.rt.data_dir);
     }
 
+    fn glow_color(&self, p: &GlassPalette) -> Hsla {
+        if self.rt.settings.silhouette_enabled {
+            let [r, g, b] = self.rt.settings.silhouette_rgb();
+            let rb = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let gb = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let bb = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
+            rgba((rb << 24) | (gb << 16) | (bb << 8) | 0x88).into()
+        } else {
+            let mut c = p.ink;
+            c.a = 0.42;
+            c
+        }
+    }
+
+    /// Renders crisp text with a luminous multi-layer halo when `font_glow` is enabled.
+    fn glow_label(
+        &self,
+        text: impl Into<SharedString>,
+        size_px: f32,
+        weight: FontWeight,
+        color: Hsla,
+        p: &GlassPalette,
+    ) -> AnyElement {
+        let text: SharedString = text.into();
+        if !self.rt.settings.font_glow {
+            return div()
+                .text_size(px(size_px))
+                .font_weight(weight)
+                .text_color(color)
+                .child(text)
+                .into_any_element();
+        }
+        let glow = self.glow_color(p);
+        let mut soft = glow;
+        soft.a = glow.a * 0.45;
+        div()
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-0.8))
+                    .top(px(0.0))
+                    .text_size(px(size_px))
+                    .font_weight(weight)
+                    .text_color(soft)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.8))
+                    .top(px(0.0))
+                    .text_size(px(size_px))
+                    .font_weight(weight)
+                    .text_color(soft)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(-0.8))
+                    .text_size(px(size_px))
+                    .font_weight(weight)
+                    .text_color(soft)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.8))
+                    .text_size(px(size_px))
+                    .font_weight(weight)
+                    .text_color(glow)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .text_size(px(size_px))
+                    .font_weight(weight)
+                    .text_color(color)
+                    .child(text),
+            )
+            .into_any_element()
+    }
+
     // ----------------------------------------------------------------------- Compact Pill (Navisle minimal)
 
     fn render_compact(&self, p: &GlassPalette) -> AnyElement {
@@ -736,13 +839,13 @@ impl IslandView {
                                 .child(if self.rt.focus.zen_active { "Zen" } else { "Focus" }),
                         ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.ink)
-                        .child(self.rt.focus.formatted_remaining()),
-                )
+                .child(self.glow_label(
+                    self.rt.focus.formatted_remaining(),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    p.ink,
+                    p,
+                ))
                 .into_any_element();
         }
 
@@ -771,13 +874,13 @@ impl IslandView {
                                 .justify_center()
                                 .child(Icon::new(L::Music).size(px(11.0)).text_color(p.accent)),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink)
-                                .child(truncate(&self.rt.media.title, 18)),
-                        ),
+                        .child(self.glow_label(
+                            truncate(&self.rt.media.title, 18),
+                            12.0,
+                            FontWeight::MEDIUM,
+                            p.ink,
+                            p,
+                        )),
                 )
                 .child(self.audio_meter(p, 5))
                 .into_any_element();
@@ -798,12 +901,13 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.ink_secondary)
-                            .child(now.format("%a %d").to_string()),
-                    )
+                    .child(self.glow_label(
+                        now.format("%a %d").to_string(),
+                        12.0,
+                        FontWeight::NORMAL,
+                        p.ink_secondary,
+                        p,
+                    ))
                     .when(self.rt.privacy.cam_in_use, |el| {
                         el.child(div().size(px(6.0)).rounded_full().bg(p.green))
                     })
@@ -816,13 +920,13 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
-                            .child(now.format("%H:%M").to_string()),
-                    )
+                    .child(self.glow_label(
+                        now.format("%H:%M").to_string(),
+                        12.0,
+                        FontWeight::SEMIBOLD,
+                        p.ink,
+                        p,
+                    ))
                     .when(unread > 0, |el| {
                         el.child(div().size(px(6.0)).rounded_full().bg(p.accent))
                     }),

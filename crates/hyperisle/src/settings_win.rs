@@ -14,7 +14,7 @@ use hi_glass::{GlassOptions, GlassState, LookParams, island_win};
 use crate::theme::GlassPalette;
 
 const WIN_W: f32 = 720.0;
-const WIN_H: f32 = 540.0;
+const WIN_H: f32 = 640.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
@@ -96,6 +96,7 @@ impl SettingsView {
             notch_factor: 0.0,
             opacity: 1.0,
             shadow: None,
+            silhouette_color: None,
         };
         if !self.glass_attached {
             hi_glass::set_look(LookParams {
@@ -146,6 +147,11 @@ impl SettingsView {
             "saturation" => {
                 self.settings.sync_rustyfiles_glass = false;
                 self.settings.saturation = v;
+            }
+            "hue" => {
+                let hex = hsl_to_hex(v * 360.0, 0.78, 0.62);
+                self.settings.silhouette_color = hex;
+                self.settings.silhouette_enabled = true;
             }
             _ => {}
         }
@@ -332,10 +338,135 @@ impl SettingsView {
             .child(
                 group_box(p)
                     .child(self.switch_row(
+                        "st-sil",
+                        "Color silhouette",
+                        s.silhouette_enabled,
+                        false,
+                        p,
+                        |v, _, _, cx| {
+                            v.settings.silhouette_enabled = !v.settings.silhouette_enabled;
+                            v.commit(cx);
+                        },
+                        cx,
+                    ))
+                    .when(s.silhouette_enabled, |el| {
+                        let swatches: [(&str, u32); 7] = [
+                            ("#D36468", 0xD36468FF),
+                            ("#F2D08F", 0xF2D08FFF),
+                            ("#4ADE80", 0x4ADE80FF),
+                            ("#60A5FA", 0x60A5FAFF),
+                            ("#A78BFA", 0xA78BFAFF),
+                            ("#F472B6", 0xF472B6FF),
+                            ("#FFFFFF", 0xFFFFFFFF),
+                        ];
+                        let [sr, sg, sb] = s.silhouette_rgb();
+                        let hue_frac = rgb_to_hue_frac(sr, sg, sb);
+                        let sil_col: Hsla = rgba(rgb_f32_to_u32(sr, sg, sb)).into();
+                        let track_w = 180.0f32;
+                        let thumb_w = 20.0f32;
+                        let thumb_left = (hue_frac * (track_w - thumb_w)).clamp(0.0, track_w - thumb_w);
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .h(px(46.0))
+                                .px_4()
+                                .border_t_1()
+                                .border_color(p.hairline)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .children(swatches.into_iter().map(|(hex, rgba_u32)| {
+                                            let active = s.silhouette_color.eq_ignore_ascii_case(hex);
+                                            let hex_s = hex.to_string();
+                                            div()
+                                                .id(SharedString::from(format!("sw-{hex}")))
+                                                .size(px(20.0))
+                                                .rounded_full()
+                                                .bg(rgba(rgba_u32))
+                                                .border_2()
+                                                .border_color(if active { p.ink } else { rgba(0x00000033).into() })
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
+                                                    v.settings.silhouette_color = hex_s.clone();
+                                                    v.commit(cx);
+                                                }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("sl-hue")
+                                        .relative()
+                                        .w(px(track_w))
+                                        .h(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                                            v.dragging_slider = Some("hue");
+                                            let frac = hue_slider_frac(f32::from(ev.position.x));
+                                            v.set_slider("hue", frac, cx);
+                                        }))
+                                        .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                                            if v.dragging_slider == Some("hue") && ev.pressed_button == Some(MouseButton::Left) {
+                                                let frac = hue_slider_frac(f32::from(ev.position.x));
+                                                v.set_slider("hue", frac, cx);
+                                            }
+                                        }))
+                                        .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| {
+                                            v.dragging_slider = None;
+                                        }))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(p.track_bg)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(px(thumb_left + thumb_w * 0.5))
+                                                        .rounded_full()
+                                                        .bg(sil_col),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(thumb_left))
+                                                .top(px(5.0))
+                                                .w(px(thumb_w))
+                                                .h(px(14.0))
+                                                .rounded_full()
+                                                .bg(sil_col)
+                                                .border_2()
+                                                .border_color(rgba(0xFFFFFFFF)),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(self.switch_row(
+                        "st-glow",
+                        "Font glow",
+                        s.font_glow,
+                        true,
+                        p,
+                        |v, _, _, cx| {
+                            v.settings.font_glow = !v.settings.font_glow;
+                            v.commit(cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.switch_row(
                         "st-rf-sync",
                         "Sync with Rustyfiles",
                         s.sync_rustyfiles_glass,
-                        false,
+                        true,
                         p,
                         |v, _, _, cx| {
                             v.settings.sync_rustyfiles_glass = !v.settings.sync_rustyfiles_glass;
@@ -878,6 +1009,56 @@ fn settings_slider_frac(win_x: f32) -> f32 {
     let left = 376.0f32;
     let width = 248.0f32;
     ((win_x - left) / width).clamp(0.0, 1.0)
+}
+
+fn hue_slider_frac(win_x: f32) -> f32 {
+    // Right-aligned 180px track inside 720px window (right margin = 24 + 16 = 40 -> left = 720 - 40 - 180 = 500)
+    let left = 500.0f32;
+    let width = 180.0f32;
+    ((win_x - left) / width).clamp(0.0, 1.0)
+}
+
+fn rgb_f32_to_u32(r: f32, g: f32, b: f32) -> u32 {
+    let rb = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let gb = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let bb = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (rb << 24) | (gb << 16) | (bb << 8) | 0xFF
+}
+
+fn rgb_to_hue_frac(r: f32, g: f32, b: f32) -> f32 {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    if d < 1e-4 {
+        return 0.0;
+    }
+    let h = if (max - r).abs() < 1e-4 {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if (max - g).abs() < 1e-4 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0).clamp(0.0, 1.0)
+}
+
+fn hsl_to_hex(h_deg: f32, s: f32, l: f32) -> String {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = (h_deg.rem_euclid(360.0)) / 60.0;
+    let x = c * (1.0 - (hp.rem_euclid(2.0) - 1.0).abs());
+    let (r1, g1, b1) = match hp as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c * 0.5;
+    let r = ((r1 + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = ((g1 + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = ((b1 + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 /// Opens the live HyperGlass HyperIsle Settings window.

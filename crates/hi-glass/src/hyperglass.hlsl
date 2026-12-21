@@ -14,6 +14,7 @@ cbuffer GlassCB : register(b0)
     float4 uTint;    // rgb: tint color, a: tint alpha
     float4 uSub;     // xy: shape center offset from window center (device px), z: notch_factor (0=floating, 1=notch), w: opacity
     float4 uPass;    // xy: src texel size (down pass), zw: output size px (down pass)
+    float4 uGlow;    // rgb: silhouette glow color (0..1), w: enabled/strength (0=off, 1=on)
 };
 
 static const float IOR = 1.5;
@@ -118,7 +119,7 @@ float4 PSGlass(VSOut i) : SV_Target
     float aa = 0.75 / s;
     float inside = 1.0 - smoothstep(-aa, aa, dist);
 
-    // Soft outer drop shadow outside the glass pill
+    // Soft outer drop shadow + optional colored silhouette halo outside the glass pill
     float shadowAlpha = 0.0;
     if (uShadow.y > 0.001 && dist > -aa)
     {
@@ -129,9 +130,19 @@ float4 PSGlass(VSOut i) : SV_Target
         shadowAlpha = uShadow.y * falloff * (1.0 - inside) * uSub.w;
     }
 
+    float outerGlowA = 0.0;
+    if (uGlow.w > 0.001 && dist > -aa)
+    {
+        float gd = max(dist, 0.0);
+        float halo = exp(-pow(gd / 7.5, 1.45));
+        outerGlowA = halo * 0.58 * uGlow.w * (1.0 - inside) * uSub.w;
+    }
+
     if (inside <= 0.001)
     {
-        return float4(0.0, 0.0, 0.0, shadowAlpha);
+        float outA = saturate(shadowAlpha + outerGlowA * (1.0 - shadowAlpha));
+        float3 outRgb = uGlow.rgb * outerGlowA;
+        return float4(outRgb, outA);
     }
 
     // Bezel refraction profile (squircle-like optical thickness along rim)
@@ -194,9 +205,17 @@ float4 PSGlass(VSOut i) : SV_Target
     float innerShade = exp(-pow(max(depthIn - rimWidth * 0.9, 0.0) / max(rimWidth * 1.4, 1.0), 2.0)) * uRim.w;
     col = saturate(col + rimLight - innerShade * 0.35);
 
-    // Premultiplied alpha composite with outer drop shadow
+    // Optional luminous colored silhouette rim hugging the exact SDF contour
+    if (uGlow.w > 0.001)
+    {
+        float rimGlow = exp(-pow(depthIn / 2.2, 2.0)) * 0.85 * uGlow.w;
+        float innerBounce = exp(-depthIn / 10.0) * 0.16 * uGlow.w;
+        col = saturate(col + uGlow.rgb * (rimGlow + innerBounce));
+    }
+
+    // Premultiplied alpha composite with outer drop shadow + colored silhouette halo
     float a = inside * uSub.w;
-    float3 premul = col * a;
-    float outAlpha = saturate(a + shadowAlpha * (1.0 - a));
+    float3 premul = col * a + uGlow.rgb * outerGlowA * (1.0 - a);
+    float outAlpha = saturate(a + max(shadowAlpha, outerGlowA) * (1.0 - a));
     return float4(premul, outAlpha);
 }

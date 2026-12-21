@@ -74,6 +74,9 @@ pub struct Settings {
     pub refraction: f32,
     pub saturation: f32,
     pub opacity: f32,
+    pub silhouette_enabled: bool,
+    pub silhouette_color: String,
+    pub font_glow: bool,
 
     // Focus & Zen
     pub focus_work_mins: u32,
@@ -137,6 +140,9 @@ impl Default for Settings {
             refraction: 0.67,
             saturation: 0.62,
             opacity: 1.0,
+            silhouette_enabled: true,
+            silhouette_color: "#D36468".into(),
+            font_glow: true,
 
             focus_work_mins: 25,
             focus_short_break_mins: 5,
@@ -249,6 +255,21 @@ impl Settings {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Segoe UI Variable Text")
+    }
+
+    /// Parses `silhouette_color` (`#RRGGBB`) into normalized `[r, g, b]` floats.
+    pub fn silhouette_rgb(&self) -> [f32; 3] {
+        let hex = self.silhouette_color.trim().trim_start_matches('#');
+        if hex.len() >= 6
+            && let Ok(v) = u32::from_str_radix(&hex[..6], 16)
+        {
+            return [
+                ((v >> 16) & 0xFF) as f32 / 255.0,
+                ((v >> 8) & 0xFF) as f32 / 255.0,
+                (v & 0xFF) as f32 / 255.0,
+            ];
+        }
+        [0.83, 0.39, 0.41]
     }
 
     pub fn load(data_dir: &Path) -> Self {

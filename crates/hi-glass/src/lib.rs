@@ -73,6 +73,8 @@ pub struct GlassOptions {
     pub opacity: f32,
     /// Optional soft outer drop shadow.
     pub shadow: Option<Shadow>,
+    /// Optional luminous colored silhouette rim `[r, g, b]` in `0.0..=1.0`.
+    pub silhouette_color: Option<[f32; 3]>,
 }
 
 impl Default for GlassOptions {
@@ -85,6 +87,7 @@ impl Default for GlassOptions {
             notch_factor: 1.0,
             opacity: 1.0,
             shadow: Some(Shadow::SOFT),
+            silhouette_color: None,
         }
     }
 }

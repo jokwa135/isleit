@@ -56,6 +56,7 @@ struct GlassCB {
     u_tint: [f32; 4],
     u_sub: [f32; 4],
     u_pass: [f32; 4],
+    u_glow: [f32; 4],
 }
 
 pub struct GpuRenderer {
@@ -538,6 +539,10 @@ impl GpuRenderer {
             u_tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], tint_alpha],
             u_sub: [sub_x, sub_y, opts.notch_factor.clamp(0.0, 1.0), opts.opacity.clamp(0.0, 1.0)],
             u_pass: [0.0; 4],
+            u_glow: match opts.silhouette_color {
+                Some([r, g, b]) => [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), 1.0],
+                None => [0.0; 4],
+            },
         };
 
         unsafe {
