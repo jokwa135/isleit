@@ -19,6 +19,7 @@ pub enum IpcCommand {
     Show,
     Hide,
     Toggle,
+    OpenSettings,
     SetWidget(String),
     ShelfAdd(Vec<PathBuf>),
     ActivityUpdate(LiveActivity),
@@ -169,6 +170,10 @@ where
         }
         "hyperisle.toggle" => {
             on_cmd(IpcCommand::Toggle);
+            Ok(json!({"ok": true}))
+        }
+        "hyperisle.openSettings" => {
+            on_cmd(IpcCommand::OpenSettings);
             Ok(json!({"ok": true}))
         }
         "hyperisle.setWidget" => {

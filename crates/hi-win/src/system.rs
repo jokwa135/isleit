@@ -154,6 +154,53 @@ pub fn shell_open(target: &str) {
     }
 }
 
+/// Enables or disables starting HyperIsle automatically with Windows (HKCU Run).
+pub fn set_start_with_windows(enable: bool) -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+        RegOpenKeyExW, RegSetValueExW,
+    };
+    let sub: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let name: Vec<u16> = "HyperIsle"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let ok = if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let cmd = format!("\"{}\"", exe.display());
+                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                RegSetValueExW(hkey, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes)).is_ok()
+            } else {
+                false
+            }
+        } else {
+            RegDeleteValueW(hkey, PCWSTR(name.as_ptr())).is_ok()
+        };
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
 /// Click-through Zen dim overlay covering the primary monitor when Zen mode is active.
 pub struct ZenDimOverlay {
     hwnd: isize,

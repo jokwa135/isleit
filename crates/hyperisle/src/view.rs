@@ -248,7 +248,8 @@ impl IslandView {
                         self.rt.inbox.upsert(n);
                     }
                 }
-                BgUpdate::Ipc(cmd) => self.handle_ipc(cmd),
+                BgUpdate::Ipc(cmd) => self.handle_ipc(cmd, cx),
+                BgUpdate::Tray(act) => self.handle_tray(act, cx),
             }
         }
 
@@ -359,7 +360,91 @@ impl IslandView {
         }
     }
 
-    fn handle_ipc(&mut self, cmd: IpcCommand) {
+    pub fn apply_external_settings(&mut self, next: hi_core::settings::Settings, cx: &mut Context<Self>) {
+        self.rt.settings = next;
+        let tabs = self.enabled_tabs();
+        if !tabs.contains(&self.rt.active_tab) {
+            if let Some(&first) = tabs.first() {
+                self.rt.active_tab = first;
+            }
+        }
+        let idx = tabs
+            .iter()
+            .position(|&t| t == self.rt.active_tab)
+            .unwrap_or(0) as f32;
+        self.switcher_y.set_target(idx * 10.0);
+        hi_glass::set_look(LookParams {
+            frost: self.rt.settings.frost,
+            tint: self.rt.settings.tint,
+            refraction: self.rt.settings.refraction,
+            saturation: self.rt.settings.saturation,
+        });
+        self.attach_or_update_glass(cx);
+        cx.notify();
+    }
+
+    fn enabled_tabs(&self) -> Vec<WidgetTab> {
+        WidgetTab::ALL
+            .iter()
+            .copied()
+            .filter(|&t| match t {
+                WidgetTab::Media => self.rt.settings.is_widget_enabled("media"),
+                WidgetTab::Inbox => self.rt.settings.is_widget_enabled("inbox"),
+                WidgetTab::Focus => self.rt.settings.is_widget_enabled("focus"),
+                WidgetTab::Clipboard => self.rt.settings.is_widget_enabled("clipboard"),
+                WidgetTab::Notes => self.rt.settings.is_widget_enabled("notes"),
+                WidgetTab::Mixer => self.rt.settings.is_widget_enabled("mixer"),
+                WidgetTab::Shelf => self.rt.settings.is_widget_enabled("shelf"),
+                WidgetTab::Agents => self.rt.settings.is_widget_enabled("agents"),
+                WidgetTab::Clock => self.rt.settings.is_widget_enabled("clock"),
+                WidgetTab::Settings => true,
+            })
+            .collect()
+    }
+
+    fn open_settings(&self, cx: &mut Context<Self>) {
+        log::info!("HyperIsle: open_settings requested");
+        let dir = self.rt.data_dir.clone();
+        let s = self.rt.settings.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                crate::settings_win::open_settings_window(dir, s, weak, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn handle_tray(&mut self, act: hi_win::tray::TrayAction, cx: &mut Context<Self>) {
+        use hi_win::tray::TrayAction;
+        match act {
+            TrayAction::Toggle => {
+                self.rt.pose = match self.rt.pose {
+                    IslandPose::Expanded => IslandPose::Compact,
+                    _ => IslandPose::Expanded,
+                };
+            }
+            TrayAction::OpenSettings => self.open_settings(cx),
+            TrayAction::Tuck => {
+                self.rt.pose = if self.rt.pose == IslandPose::Tucked {
+                    IslandPose::Compact
+                } else {
+                    IslandPose::Tucked
+                };
+            }
+            TrayAction::OpenPluginsDir => {
+                let dir = self.rt.data_dir.join("plugins");
+                let _ = std::fs::create_dir_all(&dir);
+                hi_win::system::shell_open(&dir.display().to_string());
+            }
+            TrayAction::Quit => {
+                hi_glass::detach(self.hwnd);
+                std::process::exit(0);
+            }
+        }
+    }
+
+    fn handle_ipc(&mut self, cmd: IpcCommand, cx: &mut Context<Self>) {
         match cmd {
             IpcCommand::Show => {
                 if self.rt.pose == IslandPose::Tucked {
@@ -373,6 +458,7 @@ impl IslandView {
                     _ => IslandPose::Expanded,
                 };
             }
+            IpcCommand::OpenSettings => self.open_settings(cx),
             IpcCommand::SetWidget(w) => {
                 if let Some(tab) = WidgetTab::from_name(&w) {
                     self.switch_tab(tab, 1.0);
@@ -424,11 +510,12 @@ impl IslandView {
         if next == self.rt.active_tab {
             return;
         }
-        let old_idx = WidgetTab::ALL
+        let tabs = self.enabled_tabs();
+        let old_idx = tabs
             .iter()
             .position(|&t| t == self.rt.active_tab)
             .unwrap_or(0) as isize;
-        let new_idx = WidgetTab::ALL
+        let new_idx = tabs
             .iter()
             .position(|&t| t == next)
             .unwrap_or(0) as isize;
@@ -748,7 +835,8 @@ impl IslandView {
         });
 
         // Right-edge vertical dot switcher with a liquid spring-gliding active pill marker
-        let total_h = (WidgetTab::ALL.len().saturating_sub(1) as f32) * 10.0 + 12.0;
+        let enabled_tabs = self.enabled_tabs();
+        let total_h = (enabled_tabs.len().saturating_sub(1) as f32) * 10.0 + 12.0;
         let marker_y = self.switcher_y.value.clamp(0.0, (total_h - 12.0).max(0.0));
 
         let dot_switcher = div()
@@ -764,7 +852,7 @@ impl IslandView {
                     .relative()
                     .w(px(18.0))
                     .h(px(total_h))
-                    .children(WidgetTab::ALL.iter().copied().enumerate().map(|(i, tab)| {
+                    .children(enabled_tabs.into_iter().enumerate().map(|(i, tab)| {
                         div()
                             .id(SharedString::from(format!("dot-{}", tab.label())))
                             .absolute()
@@ -1842,6 +1930,19 @@ impl IslandView {
                     }),
                 ),
             ))
+            .child(setting_row(
+                "Opacity, Glass & Plugins",
+                p,
+                soft_chip(
+                    "cfg-open-win",
+                    "Open Settings…",
+                    true,
+                    p,
+                    cx.listener(|v, _, _, cx| {
+                        v.open_settings(cx);
+                    }),
+                ),
+            ))
             .into_any_element()
     }
 }
@@ -1904,6 +2005,9 @@ impl Render for IslandView {
                         }
                         cx.notify();
                     }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|v, _, _, cx| {
+                        v.open_settings(cx);
+                    }))
                     .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
                         v.drag_start_y = Some(f32::from(ev.position.y));
                         v.drag_current_dy = 0.0;
@@ -1955,10 +2059,16 @@ impl Render for IslandView {
                         }
                         v.scroll_accum += dy;
                         if v.scroll_accum.abs() >= 12.0 {
-                            let step = if v.scroll_accum < 0.0 { 1 } else { -1 };
+                            let step = if v.scroll_accum < 0.0 { 1isize } else { -1isize };
                             v.scroll_accum = 0.0;
                             v.last_scroll_switch = Instant::now();
-                            let next = v.rt.active_tab.cycle(step);
+                            let tabs = v.enabled_tabs();
+                            let cur = tabs
+                                .iter()
+                                .position(|&t| t == v.rt.active_tab)
+                                .unwrap_or(0) as isize;
+                            let next_idx = (cur + step).rem_euclid(tabs.len().max(1) as isize) as usize;
+                            let next = tabs.get(next_idx).copied().unwrap_or(v.rt.active_tab);
                             v.switch_tab(next, step as f32);
                             log::info!("hyperisle scroll -> {:?}", v.rt.active_tab);
                             if v.rt.pose == IslandPose::Compact {

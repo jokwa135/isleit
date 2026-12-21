@@ -92,6 +92,7 @@ pub enum BgUpdate {
     ClipboardFiles(Vec<String>),
     Notifications(Vec<hi_core::stores::NotificationItem>),
     Ipc(IpcCommand),
+    Tray(hi_win::tray::TrayAction),
 }
 
 pub struct IslandRuntime {

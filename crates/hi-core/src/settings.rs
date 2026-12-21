@@ -37,12 +37,29 @@ pub struct WorldClockZone {
     pub offset_minutes: i32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Optional executable or URL to launch when triggered from the island or Settings.
+    #[serde(default)]
+    pub command: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub shape: IslandShape,
     pub allow_drag_reshape: bool,
     pub tuck_in_fullscreen: bool,
+    pub start_with_windows: bool,
     pub hover_to_show_ms: u32,
     pub auto_rehide_secs: u32,
     pub per_app_tuck: HashMap<String, TuckRule>,
@@ -67,7 +84,9 @@ pub struct Settings {
     pub zen_volume: f32,
     pub zen_dim_screen: bool,
 
-    // Widgets
+    // Widgets & Plugins
+    pub enabled_widgets: Vec<String>,
+    pub plugins: Vec<PluginEntry>,
     pub world_clocks: Vec<WorldClockZone>,
     pub max_clipboard_items: usize,
     pub max_inbox_items: usize,
@@ -80,6 +99,7 @@ impl Default for Settings {
             shape: IslandShape::Floating,
             allow_drag_reshape: true,
             tuck_in_fullscreen: true,
+            start_with_windows: false,
             hover_to_show_ms: 180,
             auto_rehide_secs: 6,
             per_app_tuck: HashMap::new(),
@@ -102,6 +122,18 @@ impl Default for Settings {
             zen_volume: 0.35,
             zen_dim_screen: true,
 
+            enabled_widgets: vec![
+                "media".into(),
+                "inbox".into(),
+                "focus".into(),
+                "clipboard".into(),
+                "notes".into(),
+                "mixer".into(),
+                "shelf".into(),
+                "agents".into(),
+                "clock".into(),
+            ],
+            plugins: Vec::new(),
             world_clocks: vec![
                 WorldClockZone {
                     label: "Manila".into(),
@@ -154,6 +186,38 @@ pub fn rustyfiles_config_dir() -> Option<PathBuf> {
 }
 
 impl Settings {
+    pub fn is_widget_enabled(&self, key: &str) -> bool {
+        self.enabled_widgets.is_empty()
+            || self.enabled_widgets.iter().any(|w| w.eq_ignore_ascii_case(key))
+    }
+
+    pub fn toggle_widget(&mut self, key: &str) {
+        if let Some(pos) = self.enabled_widgets.iter().position(|w| w.eq_ignore_ascii_case(key)) {
+            if self.enabled_widgets.len() > 1 {
+                self.enabled_widgets.remove(pos);
+            }
+        } else {
+            self.enabled_widgets.push(key.to_string());
+        }
+    }
+
+    pub fn load_plugins_folder(&mut self, data_dir: &Path) {
+        let dir = data_dir.join("plugins");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && let Ok(bytes) = std::fs::read(&path)
+                && let Ok(plugin) = serde_json::from_slice::<PluginEntry>(&bytes)
+                && !self.plugins.iter().any(|p| p.id == plugin.id)
+            {
+                self.plugins.push(plugin);
+            }
+        }
+    }
+
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("settings.json");
         let mut s: Self = std::fs::read(&path)
@@ -163,6 +227,7 @@ impl Settings {
         if s.sync_rustyfiles_glass {
             s.apply_rustyfiles_glass_sync();
         }
+        s.load_plugins_folder(data_dir);
         s
     }
 

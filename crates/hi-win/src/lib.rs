@@ -9,3 +9,4 @@ pub mod media;
 pub mod notifications;
 pub mod privacy;
 pub mod system;
+pub mod tray;

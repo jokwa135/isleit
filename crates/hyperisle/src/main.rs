@@ -7,6 +7,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod settings_win;
 mod state;
 mod theme;
 mod view;
@@ -129,6 +130,18 @@ fn main() {
 
     // Start coding agent named-pipe listeners
     hi_win::agent_pipes::start_agent_pipes(hub);
+
+    // Start Windows System Tray icon (right-click menu: Open, Settings, Tuck, Plugins, Quit)
+    let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
+    hi_win::tray::start_tray(tray_tx);
+    let bg_tray = bg_tx.clone();
+    let _ = std::thread::Builder::new()
+        .name("hi-tray-bridge".into())
+        .spawn(move || {
+            while let Ok(act) = tray_rx.recv() {
+                let _ = bg_tray.send(BgUpdate::Tray(act));
+            }
+        });
 
     let hwnd_atomic = Arc::new(std::sync::atomic::AtomicIsize::new(0));
     spawn_background_pollers(bg_tx, hwnd_atomic.clone());
