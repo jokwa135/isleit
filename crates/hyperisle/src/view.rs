@@ -41,6 +41,8 @@ pub struct IslandView {
     last_second_tick: Instant,
     last_glass_sync: Instant,
     anim_phase: f32,
+    clock_phase: f32,
+    last_pulse_paint: Instant,
     hovered: bool,
     unhovered_at: Option<Instant>,
     scroll_accum: f32,
@@ -75,6 +77,8 @@ impl IslandView {
             last_second_tick: Instant::now(),
             last_glass_sync: Instant::now(),
             anim_phase: 0.0,
+            clock_phase: 0.0,
+            last_pulse_paint: Instant::now(),
             hovered: false,
             unhovered_at: None,
             scroll_accum: 0.0,
@@ -357,6 +361,15 @@ impl IslandView {
             dirty = true;
         }
 
+        // Living mini-screen heartbeat: smooth 1 Hz colon pulse + 0.5 Hz micro-LED breath
+        if !self.manually_hidden && self.rt.pose != IslandPose::Tucked {
+            self.clock_phase = (self.clock_phase + dt * std::f32::consts::TAU) % (std::f32::consts::TAU * 2.0);
+            if self.last_pulse_paint.elapsed() >= Duration::from_millis(45) {
+                self.last_pulse_paint = Instant::now();
+                dirty = true;
+            }
+        }
+
         let mut cw = self.compact_width();
         let es = self.expanded_size();
         // Hover anticipation bloom + tactile press squish (like Navisle's FollowHover + PressMotion)
@@ -617,6 +630,42 @@ impl IslandView {
         }
     }
 
+    fn colon_alpha(&self) -> f32 {
+        // Smooth 1 Hz OLED heartbeat: stays bright for most of the second, then breathes cleanly down to 0.16
+        let wave = (self.clock_phase.cos() * 0.5 + 0.5).clamp(0.0, 1.0);
+        0.16 + 0.84 * wave.powf(0.75)
+    }
+
+    fn led_alpha(&self) -> f32 {
+        let wave = ((self.clock_phase * 0.5).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        0.48 + 0.52 * wave
+    }
+
+    /// Renders `HH:MM` or `MM:SS` with a living, smoothly blinking `:` separator (zero horizontal jitter).
+    fn glow_clock_time(
+        &self,
+        left: impl Into<SharedString>,
+        right: impl Into<SharedString>,
+        size_px: f32,
+        weight: FontWeight,
+        color: Hsla,
+        p: &GlassPalette,
+    ) -> AnyElement {
+        let mut colon_col = color;
+        colon_col.a *= self.colon_alpha();
+        div()
+            .flex()
+            .items_center()
+            .child(self.glow_label(left, size_px, weight, color, p))
+            .child(
+                div()
+                    .opacity(self.colon_alpha())
+                    .child(self.glow_label(":", size_px, weight, colon_col, p)),
+            )
+            .child(self.glow_label(right, size_px, weight, color, p))
+            .into_any_element()
+    }
+
     fn save_settings(&self) {
         let _ = self.rt.settings.save(&self.rt.data_dir);
     }
@@ -835,13 +884,11 @@ impl IslandView {
                                 .child(if self.rt.focus.zen_active { "Zen" } else { "Focus" }),
                         ),
                 )
-                .child(self.glow_label(
-                    self.rt.focus.formatted_remaining(),
-                    12.0,
-                    FontWeight::SEMIBOLD,
-                    p.ink,
-                    p,
-                ))
+                .child({
+                    let rem = self.rt.focus.formatted_remaining();
+                    let (mm, ss) = rem.split_once(':').unwrap_or((&rem, "00"));
+                    self.glow_clock_time(mm.to_string(), ss.to_string(), 12.0, FontWeight::SEMIBOLD, p.ink, p)
+                })
                 .into_any_element();
         }
 
@@ -905,10 +952,10 @@ impl IslandView {
                         p,
                     ))
                     .when(self.rt.privacy.cam_in_use, |el| {
-                        el.child(div().size(px(6.0)).rounded_full().bg(p.green))
+                        el.child(div().size(px(6.0)).rounded_full().bg(p.green).opacity(self.led_alpha()))
                     })
                     .when(self.rt.privacy.mic_in_use, |el| {
-                        el.child(div().size(px(6.0)).rounded_full().bg(p.amber))
+                        el.child(div().size(px(6.0)).rounded_full().bg(p.amber).opacity(self.led_alpha()))
                     }),
             )
             .child(
@@ -916,15 +963,16 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(self.glow_label(
-                        now.format("%H:%M").to_string(),
+                    .child(self.glow_clock_time(
+                        now.format("%H").to_string(),
+                        now.format("%M").to_string(),
                         12.0,
                         FontWeight::SEMIBOLD,
                         p.ink,
                         p,
                     ))
                     .when(unread > 0, |el| {
-                        el.child(div().size(px(6.0)).rounded_full().bg(p.accent))
+                        el.child(div().size(px(6.0)).rounded_full().bg(p.accent).opacity(self.led_alpha()))
                     }),
             )
             .into_any_element()
@@ -1240,13 +1288,11 @@ impl IslandView {
                         div()
                             .flex()
                             .flex_col()
-                            .child(self.glow_label(
-                                f.formatted_remaining(),
-                                30.0,
-                                FontWeight::BOLD,
-                                p.ink,
-                                p,
-                            ))
+                            .child({
+                                let rem = f.formatted_remaining();
+                                let (mm, ss) = rem.split_once(':').unwrap_or((&rem, "00"));
+                                self.glow_clock_time(mm.to_string(), ss.to_string(), 30.0, FontWeight::BOLD, p.ink, p)
+                            })
                             .child(self.glow_label(
                                 subtitle,
                                 12.0,
@@ -1985,6 +2031,7 @@ impl IslandView {
     fn render_clock(&self, p: &GlassPalette) -> AnyElement {
         let now_local = Local::now();
         let now_utc = Utc::now();
+        let sec_frac = (now_local.format("%S").to_string().parse::<f32>().unwrap_or(0.0) / 60.0).clamp(0.0, 1.0);
         div()
             .flex()
             .flex_col()
@@ -1993,22 +2040,51 @@ impl IslandView {
             .child(
                 div()
                     .flex()
-                    .items_baseline()
-                    .justify_between()
-                    .child(self.glow_label(
-                        now_local.format("%H:%M").to_string(),
-                        30.0,
-                        FontWeight::BOLD,
-                        p.ink,
-                        p,
-                    ))
-                    .child(self.glow_label(
-                        now_local.format("%A, %b %d").to_string(),
-                        12.0,
-                        FontWeight::NORMAL,
-                        p.ink_secondary,
-                        p,
-                    )),
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_1()
+                                    .child(self.glow_clock_time(
+                                        now_local.format("%H").to_string(),
+                                        now_local.format("%M").to_string(),
+                                        30.0,
+                                        FontWeight::BOLD,
+                                        p.ink,
+                                        p,
+                                    ))
+                                    .child(self.glow_label(
+                                        now_local.format("%S").to_string(),
+                                        13.0,
+                                        FontWeight::MEDIUM,
+                                        p.ink_muted,
+                                        p,
+                                    )),
+                            )
+                            .child(self.glow_label(
+                                now_local.format("%A, %b %d").to_string(),
+                                12.0,
+                                FontWeight::NORMAL,
+                                p.ink_secondary,
+                                p,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(2.0))
+                            .rounded_full()
+                            .bg(p.track_bg)
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(sec_frac)).rounded_full().bg(p.accent)),
+                    ),
             )
             .child(
                 div()
@@ -2019,8 +2095,9 @@ impl IslandView {
                         let offset = FixedOffset::east_opt(z.offset_minutes * 60)
                             .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
                         let dt = now_utc.with_timezone(&offset);
-                        let ztime = dt.format("%H:%M").to_string();
-                        let hour = dt.format("%H").to_string().parse::<u32>().unwrap_or(12);
+                        let zh = dt.format("%H").to_string();
+                        let zm = dt.format("%M").to_string();
+                        let hour = zh.parse::<u32>().unwrap_or(12);
                         let is_day = (6..18).contains(&hour);
                         div()
                             .flex_1()
@@ -2045,7 +2122,7 @@ impl IslandView {
                                             .text_color(if is_day { p.amber } else { p.accent }),
                                     ),
                             )
-                            .child(self.glow_label(ztime, 14.0, FontWeight::SEMIBOLD, p.ink, p))
+                            .child(self.glow_clock_time(zh, zm, 14.0, FontWeight::SEMIBOLD, p.ink, p))
                     })),
             )
             .into_any_element()
