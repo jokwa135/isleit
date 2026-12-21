@@ -130,12 +130,17 @@ float4 PSGlass(VSOut i) : SV_Target
         shadowAlpha = uShadow.y * falloff * (1.0 - inside) * uSub.w;
     }
 
+    // In Notch mode (uSub.z = 1), suppress glow & rim along the top edge so it stays flush with the screen bezel
+    float distFromTop = pCss.y + uShape.y;
+    float notchTopGlowMask = lerp(1.0, smoothstep(0.0, 12.0, distFromTop), saturate(uSub.z));
+    float notchTopRimMask = lerp(1.0, smoothstep(0.0, 6.0, distFromTop), saturate(uSub.z));
+
     float outerGlowA = 0.0;
     if (uGlow.w > 0.001 && dist > -aa)
     {
         float gd = max(dist, 0.0);
         float halo = exp(-pow(gd / 7.5, 1.45));
-        outerGlowA = halo * 0.58 * uGlow.w * (1.0 - inside) * uSub.w;
+        outerGlowA = halo * 0.58 * uGlow.w * notchTopGlowMask * (1.0 - inside) * uSub.w;
     }
 
     if (inside <= 0.001)
@@ -199,17 +204,17 @@ float4 PSGlass(VSOut i) : SV_Target
     float rimWidth = max(uRim.z, 0.6);
     float rimBand = exp(-pow(depthIn / rimWidth, 2.0));
     float specAlign = saturate(dot(-normal2, lightDir) * 0.5 + 0.5);
-    float rimLight = rimBand * (0.35 + 0.65 * pow(specAlign, 2.2)) * uRim.y;
+    float rimLight = rimBand * (0.35 + 0.65 * pow(specAlign, 2.2)) * uRim.y * notchTopRimMask;
 
     // Bottom edge subtle reflection + inner hairline shade
-    float innerShade = exp(-pow(max(depthIn - rimWidth * 0.9, 0.0) / max(rimWidth * 1.4, 1.0), 2.0)) * uRim.w;
+    float innerShade = exp(-pow(max(depthIn - rimWidth * 0.9, 0.0) / max(rimWidth * 1.4, 1.0), 2.0)) * uRim.w * notchTopRimMask;
     col = saturate(col + rimLight - innerShade * 0.35);
 
-    // Optional luminous colored silhouette rim hugging the exact SDF contour
+    // Optional luminous colored silhouette rim hugging the exact SDF contour (masked on top edge in Notch mode)
     if (uGlow.w > 0.001)
     {
-        float rimGlow = exp(-pow(depthIn / 2.2, 2.0)) * 0.85 * uGlow.w;
-        float innerBounce = exp(-depthIn / 10.0) * 0.16 * uGlow.w;
+        float rimGlow = exp(-pow(depthIn / 2.2, 2.0)) * 0.85 * uGlow.w * notchTopGlowMask;
+        float innerBounce = exp(-depthIn / 10.0) * 0.16 * uGlow.w * notchTopGlowMask;
         col = saturate(col + uGlow.rgb * (rimGlow + innerBounce));
     }
 
