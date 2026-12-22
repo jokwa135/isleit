@@ -3,6 +3,7 @@
 //! Renders a real-time refracted, frosted, specular-rimmed liquid glass surface behind
 //! a transparent GPUI window using Direct3D 11 + DirectComposition + DXGI capture.
 
+pub mod canvas;
 pub mod gpu;
 pub mod island_win;
 
@@ -75,6 +76,12 @@ pub struct GlassOptions {
     pub shadow: Option<Shadow>,
     /// Optional luminous colored silhouette rim `[r, g, b, intensity]` (`0.0..=1.0`).
     pub silhouette_glow: Option<[f32; 4]>,
+    /// Optional custom glass background tint color `[r, g, b]` (`0.0..=1.0`).
+    pub bg_color: Option<[f32; 3]>,
+    /// Traveling Border Beam normalized phase (`0.0..1.0`).
+    pub beam_phase: f32,
+    /// Traveling Border Beam intensity (`0.0..=1.0`).
+    pub beam_strength: f32,
 }
 
 impl Default for GlassOptions {
@@ -88,6 +95,9 @@ impl Default for GlassOptions {
             opacity: 1.0,
             shadow: Some(Shadow::SOFT),
             silhouette_glow: None,
+            bg_color: None,
+            beam_phase: 0.0,
+            beam_strength: 0.0,
         }
     }
 }
@@ -97,6 +107,7 @@ enum Cmd {
     Update(isize, GlassOptions),
     SetLook(LookParams),
     Detach(isize),
+    RevealWake,
 }
 
 struct SharedState {
@@ -123,20 +134,24 @@ fn ensure_engine() -> Sender<Cmd> {
     let (tx, rx) = unbounded::<Cmd>();
     *guard = Some(tx.clone());
 
+    let wake_tx = tx.clone();
     std::thread::Builder::new()
         .name("hi-glass".into())
-        .spawn(move || engine_loop(rx))
+        .spawn(move || engine_loop(rx, wake_tx))
         .expect("failed to spawn hi-glass thread");
 
     tx
 }
 
-fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>) {
+fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>, wake_tx: Sender<Cmd>) {
     let mut renderer: Option<gpu::GpuRenderer> = None;
     let mut surfaces: HashMap<isize, (gpu::WindowSurface, GlassOptions)> = HashMap::new();
     let mut look = SHARED.read().look;
     let mut revealed = false;
     let mut reveal_hold_until: Option<Instant> = None;
+    let cross_reveal = island_win::AffinityReveal::start(move || {
+        let _ = wake_tx.send(Cmd::RevealWake);
+    });
 
     loop {
         let timeout = if surfaces.is_empty() {
@@ -162,9 +177,39 @@ fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>) {
             continue;
         };
 
-        // Screenshot-safe freeze & reveal: when Snipping Tool / Win+Shift+S / PrintScreen / ShareX is active,
-        // freeze DXGI capture on the last presented glass frame and lift WDA_EXCLUDEFROMCAPTURE so HyperIsle
-        // stays 100% visible in screenshots with zero feedback.
+        // 1. Cross-process freeze-and-reveal handshake (Rustyfiles snip: Win+Shift+S / Dock / --snip).
+        if let Some(ref rev) = cross_reveal
+            && rev.is_requested()
+        {
+            let manage_affinity = !revealed;
+            if manage_affinity {
+                for &hwnd in surfaces.keys() {
+                    island_win::set_exclude_from_capture(hwnd, false);
+                }
+            }
+            rev.set_acknowledged(true);
+            let started = Instant::now();
+            while rev.is_requested() {
+                if started.elapsed() >= Duration::from_millis(1500) {
+                    log::warn!("hi-glass: cross-process reveal timed out; restoring exclusion");
+                    rev.force_clear_request();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rev.set_acknowledged(false);
+            if manage_affinity {
+                for &hwnd in surfaces.keys() {
+                    island_win::set_exclude_from_capture(hwnd, true);
+                }
+                island_win::dwm_flush_twice();
+                gpu.reset_duplication();
+            }
+            rev.notify_resumed();
+            continue;
+        }
+
+        // 2. External screenshot-tool freeze & reveal (Snipping Tool / Win+Shift+S / PrintScreen / ShareX).
         let now = Instant::now();
         let snip_now = island_win::is_screenshot_tool_active();
         let want_reveal = if snip_now {
@@ -180,6 +225,10 @@ fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>) {
             revealed = want_reveal;
             for &hwnd in surfaces.keys() {
                 island_win::set_exclude_from_capture(hwnd, !revealed);
+            }
+            if !revealed {
+                island_win::dwm_flush_twice();
+                gpu.reset_duplication();
             }
         }
         if revealed {
@@ -204,6 +253,7 @@ fn engine_loop(rx: crossbeam_channel::Receiver<Cmd>) {
         }
         for (hwnd, reason) in failed {
             surfaces.remove(&hwnd);
+            island_win::mark_glass_window(hwnd, false);
             island_win::set_exclude_from_capture(hwnd, false);
             SHARED.write().states.insert(hwnd, GlassState::Failed(reason));
         }
@@ -219,12 +269,14 @@ fn handle_cmd(
     match cmd {
         Cmd::Attach(hwnd, opts) => {
             SHARED.write().states.insert(hwnd, GlassState::Starting);
+            island_win::mark_glass_window(hwnd, true);
             island_win::set_exclude_from_capture(hwnd, true);
             if renderer.is_none() {
                 match gpu::GpuRenderer::new() {
                     Ok(r) => *renderer = Some(r),
                     Err(e) => {
                         log::error!("hi-glass init failed: {e}");
+                        island_win::mark_glass_window(hwnd, false);
                         island_win::set_exclude_from_capture(hwnd, false);
                         SHARED
                             .write()
@@ -243,6 +295,7 @@ fn handle_cmd(
                     }
                     Err(e) => {
                         log::error!("hi-glass surface failed for {hwnd:#x}: {e}");
+                        island_win::mark_glass_window(hwnd, false);
                         island_win::set_exclude_from_capture(hwnd, false);
                         SHARED
                             .write()
@@ -263,11 +316,13 @@ fn handle_cmd(
         }
         Cmd::Detach(hwnd) => {
             surfaces.remove(&hwnd);
+            island_win::mark_glass_window(hwnd, false);
             island_win::set_exclude_from_capture(hwnd, false);
             let mut st = SHARED.write();
             st.states.remove(&hwnd);
             st.lumas.remove(&hwnd);
         }
+        Cmd::RevealWake => {}
     }
 }
 

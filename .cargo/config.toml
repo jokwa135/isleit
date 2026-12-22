@@ -1,6 +1,6 @@
 [build]
 rustflags = [
-    "--remap-path-prefix=D:\\AI\\Projects\\HyperIsle=/hyperisle",
+    "--remap-path-prefix=D:\\AI\\Projects\\ISLEit=/isleit",
     "--remap-path-prefix=D:\\AI\\Runtimes\\cargo=/cargo",
     "--remap-path-prefix=D:\\AI\\Runtimes\\rustup=/rustup",
 ]

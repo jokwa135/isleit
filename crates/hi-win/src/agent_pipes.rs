@@ -1,12 +1,12 @@
 //! Windows Named Pipe servers for coding agent hook integration
-//! (`\\.\pipe\HyperIsle.AgentEvents.v1` and `\\.\pipe\HyperIsle.AgentAsks.v1`).
+//! (`\\.\pipe\ISLEit.AgentEvents.v1` and `\\.\pipe\ISLEit.AgentAsks.v1`).
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::sync::Arc;
 
 use hi_core::agents::{ActivityHub, AgentEventPayload, AgentKind, AgentQuestion};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     FlushFileBuffers, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
@@ -16,8 +16,8 @@ use windows::Win32::System::Pipes::{
 };
 use windows_core::PCWSTR;
 
-pub const EVENTS_PIPE: &str = r"\\.\pipe\HyperIsle.AgentEvents.v1";
-pub const ASKS_PIPE: &str = r"\\.\pipe\HyperIsle.AgentAsks.v1";
+pub const EVENTS_PIPE: &str = r"\\.\pipe\ISLEit.AgentEvents.v1";
+pub const ASKS_PIPE: &str = r"\\.\pipe\ISLEit.AgentAsks.v1";
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -54,7 +54,10 @@ fn events_pipe_loop(hub: Arc<ActivityHub>) {
             std::thread::sleep(std::time::Duration::from_millis(500));
             continue;
         }
-        let connected = unsafe { ConnectNamedPipe(handle, None).is_ok() };
+        let connected = match unsafe { ConnectNamedPipe(handle, None) } {
+            Ok(()) => true,
+            Err(e) => e.code() == windows_core::HRESULT::from_win32(ERROR_PIPE_CONNECTED.0),
+        };
         if connected {
             let mut buf = vec![0u8; 16 * 1024];
             let mut read = 0u32;
@@ -96,7 +99,10 @@ fn asks_pipe_loop(hub: Arc<ActivityHub>) {
             std::thread::sleep(std::time::Duration::from_millis(500));
             continue;
         }
-        let connected = unsafe { ConnectNamedPipe(handle, None).is_ok() };
+        let connected = match unsafe { ConnectNamedPipe(handle, None) } {
+            Ok(()) => true,
+            Err(e) => e.code() == windows_core::HRESULT::from_win32(ERROR_PIPE_CONNECTED.0),
+        };
         if connected {
             let hub_clone = hub.clone();
             let raw = handle.0 as isize;
@@ -142,10 +148,15 @@ fn handle_ask_client(handle: HANDLE, hub: Arc<ActivityHub>) {
             .filter(|o: &Vec<String>| !o.is_empty())
             .unwrap_or_else(|| vec!["Allow".into(), "Deny".into()]);
 
+        let kind: AgentKind = v
+            .get("kind")
+            .cloned()
+            .and_then(|k| serde_json::from_value(k).ok())
+            .unwrap_or(AgentKind::ClaudeCode);
         let (tx, rx) = std::sync::mpsc::channel();
         hub.register_question(
             session_id,
-            AgentKind::ClaudeCode,
+            kind,
             AgentQuestion {
                 ask_id,
                 prompt,

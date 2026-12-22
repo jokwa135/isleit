@@ -2,10 +2,13 @@
 //! Mirrors Rustyfiles' HyperDownload add-on IPC convention so Rustyfiles can seamlessly push
 //! live transfer/download progress, send files to the Shelf, sync HyperGlass sliders, and toggle the island.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -13,17 +16,67 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::agents::{AgentEventPayload, LiveActivity};
+use crate::settings::{IslandShape, NavStyle, PluginEntry};
+
+/// Live dynamic dashboard card pushed by any external add-on or plugin (e.g. CLACKit, HyperDownload).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LivePluginCard {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub sub: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub progress: Option<f32>,
+    #[serde(default)]
+    pub accent: Option<String>,
+    #[serde(default)]
+    pub pulse: bool,
+    #[serde(default)]
+    pub command: String,
+}
+
+/// Ephemeral Dynamic Island live alert banner (auto-dismisses after `duration_ms`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveToast {
+    pub title: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub accent: Option<String>,
+    #[serde(default = "default_toast_ms")]
+    pub duration_ms: u32,
+}
+
+fn default_toast_ms() -> u32 {
+    2400
+}
 
 #[derive(Clone, Debug)]
 pub enum IpcCommand {
     Show,
     Hide,
     Toggle,
+    Expand,
+    Compact,
     OpenSettings,
+    SetSettingsPage(String),
+    SetDarkMode(bool),
     SetWidget(String),
+    SetShape(IslandShape),
+    SetNavStyle(NavStyle),
+    SetClock12h(bool),
+    SetOpacity(f32),
     ShelfAdd(Vec<PathBuf>),
     ActivityUpdate(LiveActivity),
     ActivityClear(String),
+    RegisterPlugin(PluginEntry),
+    PushWidget(LivePluginCard),
+    RemoveWidget(String),
+    Toast(LiveToast),
     SyncGlass {
         frost: Option<f32>,
         tint: Option<f32>,
@@ -44,9 +97,18 @@ pub struct RpcInfo {
 fn generate_token() -> String {
     let now = Utc::now().timestamp_nanos_opt().unwrap_or(0);
     let pid = std::process::id();
+    let r1 = RandomState::new().build_hasher().finish();
+    let r2 = RandomState::new().build_hasher().finish();
     let mut h = Sha256::new();
-    h.update(format!("hyperisle-{pid}-{now}").as_bytes());
+    h.update(format!("isleit-{pid}-{now}-{r1:016x}-{r2:016x}").as_bytes());
     h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Starts the JSON-RPC 2.0 HTTP server on an ephemeral loopback port and writes `rpc.json`.
@@ -63,19 +125,27 @@ where
         pid: std::process::id(),
     };
     std::fs::create_dir_all(data_dir)?;
-    std::fs::write(
-        data_dir.join("rpc.json"),
-        serde_json::to_vec_pretty(&info).unwrap_or_default(),
-    )?;
+    let rpc_path = data_dir.join("rpc.json");
+    let rpc_tmp = data_dir.join("rpc.json.tmp");
+    std::fs::write(&rpc_tmp, serde_json::to_vec_pretty(&info).unwrap_or_default())?;
+    std::fs::rename(&rpc_tmp, &rpc_path)?;
 
     let handler = Arc::new(on_cmd);
+    let active_conns = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("hi-rpc".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
+                if active_conns.load(Ordering::Relaxed) >= 16 {
+                    drop(stream);
+                    continue;
+                }
+                active_conns.fetch_add(1, Ordering::Relaxed);
+                let guard = ConnGuard(active_conns.clone());
                 let tok = token.clone();
                 let h = handler.clone();
                 std::thread::spawn(move || {
+                    let _g = guard;
                     let _ = handle_http_conn(stream, &tok, &*h);
                 });
             }
@@ -95,13 +165,20 @@ where
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut content_length = 0usize;
+    let mut header_bytes = 0usize;
+    let mut header_lines = 0usize;
     let mut line = String::new();
-    // Read request line + headers
+    // Read request line + headers (bounded to 64 lines / 8 KB)
     loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
+        header_bytes += n;
+        header_lines += 1;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if header_lines > 64 || header_bytes > 8192 {
+            return write_json_response(&mut stream, 400, json!({"error": "headers too large"}));
         }
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("content-length")
@@ -156,27 +233,47 @@ where
     F: Fn(IpcCommand),
 {
     match method {
-        "hyperisle.ping" => Ok(json!({
-            "name": "HyperIsle",
+        "isleit.ping" => Ok(json!({
+            "name": "ISLEit",
             "version": env!("CARGO_PKG_VERSION"),
         })),
-        "hyperisle.show" => {
+        "isleit.show" => {
             on_cmd(IpcCommand::Show);
             Ok(json!({"ok": true}))
         }
-        "hyperisle.hide" => {
+        "isleit.hide" => {
             on_cmd(IpcCommand::Hide);
             Ok(json!({"ok": true}))
         }
-        "hyperisle.toggle" => {
+        "isleit.toggle" => {
             on_cmd(IpcCommand::Toggle);
             Ok(json!({"ok": true}))
         }
-        "hyperisle.openSettings" => {
-            on_cmd(IpcCommand::OpenSettings);
+        "isleit.expand" => {
+            on_cmd(IpcCommand::Expand);
             Ok(json!({"ok": true}))
         }
-        "hyperisle.setWidget" => {
+        "isleit.compact" => {
+            on_cmd(IpcCommand::Compact);
+            Ok(json!({"ok": true}))
+        }
+        "isleit.openSettings" => {
+            if let Some(page) = params.get("page").and_then(Value::as_str) {
+                on_cmd(IpcCommand::SetSettingsPage(page.to_string()));
+            } else {
+                on_cmd(IpcCommand::OpenSettings);
+            }
+            Ok(json!({"ok": true}))
+        }
+        "isleit.setDarkMode" => {
+            let dark = params
+                .get("dark")
+                .and_then(Value::as_bool)
+                .ok_or("missing dark")?;
+            on_cmd(IpcCommand::SetDarkMode(dark));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.setWidget" => {
             let widget = params
                 .get("widget")
                 .and_then(Value::as_str)
@@ -184,7 +281,150 @@ where
             on_cmd(IpcCommand::SetWidget(widget.to_string()));
             Ok(json!({"ok": true}))
         }
-        "hyperisle.shelfAdd" => {
+        "isleit.setShape" => {
+            let name = params
+                .get("shape")
+                .and_then(Value::as_str)
+                .ok_or("missing shape")?;
+            let shape = IslandShape::from_name(name).ok_or("unknown shape")?;
+            on_cmd(IpcCommand::SetShape(shape));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.setNavStyle" => {
+            let name = params
+                .get("style")
+                .and_then(Value::as_str)
+                .ok_or("missing style")?;
+            let style = NavStyle::from_name(name).ok_or("unknown style")?;
+            on_cmd(IpcCommand::SetNavStyle(style));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.setClock12h" => {
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or("missing enabled")?;
+            on_cmd(IpcCommand::SetClock12h(enabled));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.setOpacity" => {
+            let opacity = params
+                .get("opacity")
+                .and_then(Value::as_f64)
+                .ok_or("missing opacity")? as f32;
+            on_cmd(IpcCommand::SetOpacity(opacity.clamp(0.15, 1.0)));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.registerPlugin" => {
+            let plugin = PluginEntry {
+                id: params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("missing id")?
+                    .to_string(),
+                name: params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Plugin")
+                    .to_string(),
+                description: params
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                command: params
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                poll_command: params
+                    .get("poll_command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                poll_secs: params
+                    .get("poll_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 300) as u32,
+                accent: params.get("accent").and_then(Value::as_str).map(String::from),
+                source: params
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rpc")
+                    .to_string(),
+                enabled: params.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            };
+            on_cmd(IpcCommand::RegisterPlugin(plugin));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.pushWidget" => {
+            let card = LivePluginCard {
+                id: params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("missing id")?
+                    .to_string(),
+                title: params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Plugin")
+                    .to_string(),
+                value: params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                sub: params
+                    .get("sub")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                badge: params.get("badge").and_then(Value::as_str).map(String::from),
+                progress: params.get("progress").and_then(Value::as_f64).map(|v| (v as f32).clamp(0.0, 1.0)),
+                accent: params.get("accent").and_then(Value::as_str).map(String::from),
+                pulse: params.get("pulse").and_then(Value::as_bool).unwrap_or(false),
+                command: params
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            };
+            on_cmd(IpcCommand::PushWidget(card));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.removeWidget" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("missing id")?
+                .to_string();
+            on_cmd(IpcCommand::RemoveWidget(id));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.toast" => {
+            let toast = LiveToast {
+                title: params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                value: params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                accent: params.get("accent").and_then(Value::as_str).map(String::from),
+                duration_ms: params
+                    .get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2400)
+                    .clamp(600, 8000) as u32,
+            };
+            on_cmd(IpcCommand::Toast(toast));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.shelfAdd" => {
             let paths: Vec<PathBuf> = params
                 .get("paths")
                 .and_then(Value::as_array)
@@ -197,12 +437,12 @@ where
             on_cmd(IpcCommand::ShelfAdd(paths));
             Ok(json!({"added": count}))
         }
-        "hyperisle.activityUpdate" => {
+        "isleit.activityUpdate" => {
             let act = LiveActivity {
                 id: params.get("id").and_then(Value::as_str).unwrap_or("op").into(),
                 kind: params.get("kind").and_then(Value::as_str).unwrap_or("copy").into(),
                 label: params.get("label").and_then(Value::as_str).unwrap_or("Working").into(),
-                progress: params.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                progress: (params.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32).clamp(0.0, 1.0),
                 speed_bps: params.get("speed_bps").and_then(Value::as_u64).unwrap_or(0),
                 eta_secs: params.get("eta_secs").and_then(Value::as_u64),
                 paused: params.get("paused").and_then(Value::as_bool).unwrap_or(false),
@@ -211,12 +451,12 @@ where
             on_cmd(IpcCommand::ActivityUpdate(act));
             Ok(json!({"ok": true}))
         }
-        "hyperisle.activityClear" => {
+        "isleit.activityClear" => {
             let id = params.get("id").and_then(Value::as_str).unwrap_or("op").into();
             on_cmd(IpcCommand::ActivityClear(id));
             Ok(json!({"ok": true}))
         }
-        "hyperisle.syncGlass" => {
+        "isleit.syncGlass" => {
             on_cmd(IpcCommand::SyncGlass {
                 frost: params.get("frost").and_then(Value::as_f64).map(|v| v as f32),
                 tint: params.get("tint").and_then(Value::as_f64).map(|v| v as f32),
@@ -226,7 +466,7 @@ where
             });
             Ok(json!({"ok": true}))
         }
-        "hyperisle.agentEvent" => {
+        "isleit.agentEvent" => {
             let ev: AgentEventPayload = serde_json::from_value(
                 params.get("event").cloned().unwrap_or_else(|| params.clone()),
             )
@@ -275,7 +515,7 @@ mod tests {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 7,
-            "method": "hyperisle.shelfAdd",
+            "method": "isleit.shelfAdd",
             "params": { "token": info.token, "paths": ["sample.txt"] }
         })
         .to_string();

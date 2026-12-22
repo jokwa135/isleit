@@ -1,4 +1,14 @@
-//! Windows Notification Listener (`UserNotificationListener`) polling.
+//! Windows Notification capture:
+//! 1. WinRT `UserNotificationListener` (when running with MSIX package identity)
+//! 2. Shared read-only scanner for `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`
+//!    (+ `-wal`), enabling live OS toast capture on standalone unpackaged `.exe` installs.
+
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
 
 use chrono::{TimeZone, Utc};
 use hi_core::stores::NotificationItem;
@@ -7,9 +17,16 @@ use windows::UI::Notifications::Management::{
 };
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
 
-/// Polls active Windows toast notifications when access is granted by Windows.
-/// Safely returns an empty list on unpackaged runs where UserNotificationListener is unavailable.
+/// Polls active Windows toast notifications (MSIX listener first, then unpackaged WPN DB).
 pub fn poll_notifications() -> Vec<NotificationItem> {
+    let winrt = poll_winrt_notifications();
+    if !winrt.is_empty() {
+        return winrt;
+    }
+    poll_wpn_database()
+}
+
+fn poll_winrt_notifications() -> Vec<NotificationItem> {
     let Ok(listener) = UserNotificationListener::Current() else {
         return Vec::new();
     };
@@ -69,7 +86,6 @@ pub fn poll_notifications() -> Vec<NotificationItem> {
             .CreationTime()
             .ok()
             .and_then(|dt| {
-                // Windows FILETIME (100ns ticks since 1601-01-01) -> Unix seconds
                 let unix_ticks = dt.UniversalTime - 116_444_736_000_000_000;
                 Utc.timestamp_opt(unix_ticks / 10_000_000, 0).single()
             })
@@ -86,5 +102,135 @@ pub fn poll_notifications() -> Vec<NotificationItem> {
             });
         }
     }
+    out
+}
+
+fn read_shared(path: &std::path::Path) -> Option<Vec<u8>> {
+    // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE = 7
+    let mut f = OpenOptions::new().read(true).share_mode(7).open(path).ok()?;
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    Some(buf)
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .trim()
+        .to_string()
+}
+
+fn hash_id(a: &str, b: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for byte in a.as_bytes().iter().chain(b.as_bytes()) {
+        h ^= *byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn extract_toasts(bytes: &[u8], seen: &mut HashSet<u64>, out: &mut Vec<NotificationItem>) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("<toast") {
+        let start = pos + rel;
+        let end_rel = match text[start..].find("</toast>") {
+            Some(e) if e < 4096 => e + 8,
+            _ => {
+                pos = start + 6;
+                continue;
+            }
+        };
+        let block = &text[start..start + end_rel];
+        pos = start + end_rel;
+
+        let mut texts = Vec::new();
+        let mut tpos = 0usize;
+        while let Some(tr) = block[tpos..].find("<text") {
+            let ts = tpos + tr;
+            let Some(gt) = block[ts..].find('>') else { break };
+            let val_start = ts + gt + 1;
+            let Some(te) = block[val_start..].find("</text>") else { break };
+            let raw = &block[val_start..val_start + te];
+            let clean = unescape_xml(raw);
+            if !clean.is_empty() {
+                texts.push(clean);
+            }
+            tpos = val_start + te + 7;
+            if texts.len() >= 2 {
+                break;
+            }
+        }
+        if texts.is_empty() {
+            continue;
+        }
+        let title = texts[0].clone();
+        let body = texts.get(1).cloned().unwrap_or_default();
+        let id = hash_id(&title, &body);
+        if seen.insert(id) {
+            out.push(NotificationItem {
+                id,
+                app_name: "System".into(),
+                title,
+                body,
+                received_at: Utc::now(),
+                read: false,
+            });
+        }
+    }
+}
+
+static LAST_WPN_SIG: Mutex<Option<(u64, u64, u64, u64)>> = Mutex::new(None);
+
+fn file_sig(path: &std::path::Path) -> (u64, u64) {
+    let Ok(m) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let len = m.len();
+    let secs = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (len, secs)
+}
+
+/// Reads live Windows toast payloads directly from `wpndatabase.db` and `wpndatabase.db-wal`.
+fn poll_wpn_database() -> Vec<NotificationItem> {
+    let Some(base) = dirs::data_local_dir() else {
+        return Vec::new();
+    };
+    let notif_dir = base.join("Microsoft").join("Windows").join("Notifications");
+    let wal_path = notif_dir.join("wpndatabase.db-wal");
+    let db_path = notif_dir.join("wpndatabase.db");
+    let (wl, wt) = file_sig(&wal_path);
+    let (dl, dt) = file_sig(&db_path);
+    let sig = (wl, wt, dl, dt);
+    {
+        let mut guard = LAST_WPN_SIG.lock().unwrap_or_else(|p| p.into_inner());
+        if *guard == Some(sig) {
+            return Vec::new();
+        }
+        *guard = Some(sig);
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    // Check WAL first (newest uncheckpointed notifications), then main DB
+    for path in [&wal_path, &db_path] {
+        if let Some(bytes) = read_shared(path) {
+            extract_toasts(&bytes, &mut seen, &mut out);
+        }
+    }
+    if out.len() > 25 {
+        let start = out.len() - 25;
+        out.drain(..start);
+    }
+    out.reverse();
     out
 }

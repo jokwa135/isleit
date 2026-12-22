@@ -4,6 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -12,13 +13,14 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
-use windows_core::PCWSTR;
+use windows_core::{PCWSTR, w};
 
 const WM_TRAY_ICON: u32 = WM_APP + 42;
 const CMD_TOGGLE: usize = 1001;
@@ -27,7 +29,7 @@ const CMD_TUCK: usize = 1003;
 const CMD_PLUGINS_DIR: usize = 1004;
 const CMD_QUIT: usize = 1005;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     Toggle,
     OpenSettings,
@@ -36,7 +38,59 @@ pub enum TrayAction {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IslandMenuAction {
+    ToggleExpand,
+    Hide,
+    OpenSettings,
+    Quit,
+}
+
+/// Shows a native Win32 context menu at the cursor when right-clicking the island.
+pub fn show_island_context_menu(owner_hwnd: isize, expanded: bool) -> Option<IslandMenuAction> {
+    unsafe {
+        let hwnd = HWND(owner_hwnd as *mut _);
+        let Ok(menu) = CreatePopupMenu() else {
+            return None;
+        };
+        let add = |id: usize, label: &str| {
+            let w = to_wide(label);
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+        };
+        add(1, if expanded { "Collapse" } else { "Expand" });
+        add(2, "Hide ISLEit");
+        add(3, "Settings…");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add(4, "Quit ISLEit");
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        match chosen.0 as usize {
+            1 => Some(IslandMenuAction::ToggleExpand),
+            2 => Some(IslandMenuAction::Hide),
+            3 => Some(IslandMenuAction::OpenSettings),
+            4 => Some(IslandMenuAction::Quit),
+            _ => None,
+        }
+    }
+}
+
 static TRAY_TX: OnceLock<Sender<TrayAction>> = OnceLock::new();
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_JOIN: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -79,11 +133,41 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            TRAY_HWND.store(0, Ordering::Release);
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        _ => {
+            let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if tb_msg != 0 && msg == tb_msg {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                let hicon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::without_provenance(1)))
+                    .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                    .unwrap_or_default();
+                let mut tip = [0u16; 128];
+                for (dst, src) in tip.iter_mut().zip("ISLEit".encode_utf16()) {
+                    *dst = src;
+                }
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: 1,
+                    uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                    uCallbackMessage: WM_TRAY_ICON,
+                    hIcon: hicon,
+                    szTip: tip,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
     }
 }
 
@@ -95,29 +179,32 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let w = to_wide(label);
         let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
     };
-    add(CMD_TOGGLE, "Open / Expand HyperIsle");
+    add(CMD_TOGGLE, "Expand / Compact");
+    add(CMD_TUCK, "Show / Hide ISLEit");
     add(CMD_SETTINGS, "Settings…");
-    add(CMD_TUCK, "Tuck / Hide");
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    add(CMD_PLUGINS_DIR, "Open Plugins Folder");
+    add(CMD_PLUGINS_DIR, "Open Add-ons Folder");
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    add(CMD_QUIT, "Quit HyperIsle");
+    add(CMD_QUIT, "Quit ISLEit");
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None);
     let _ = DestroyMenu(menu);
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 }
 
 /// Spawns the Windows System Tray icon on a dedicated Win32 message-loop thread.
 pub fn start_tray(tx: Sender<TrayAction>) {
     let _ = TRAY_TX.set(tx);
-    let _ = std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("hi-tray".into())
         .spawn(|| unsafe {
+            let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            WM_TASKBAR_CREATED.store(tb_msg, Ordering::Relaxed);
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let class_name = to_wide("HyperIsleTrayHost");
+            let class_name = to_wide("ISLEitTrayHost");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(tray_wnd_proc),
                 hInstance: hinst.into(),
@@ -142,14 +229,15 @@ pub fn start_tray(tx: Sender<TrayAction>) {
             ) else {
                 return;
             };
+            TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
 
-            // Load embedded icon resource ID 1 (hyperisle.ico), fallback to default app icon
-            let hicon = LoadIconW(Some(hinst.into()), PCWSTR(1usize as *const u16))
+            // Load embedded icon resource ID 1 (isleit.ico), fallback to default app icon
+            let hicon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::without_provenance(1)))
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))
                 .unwrap_or_default();
 
             let mut tip = [0u16; 128];
-            for (dst, src) in tip.iter_mut().zip("HyperIsle — HyperGlass Island".encode_utf16()) {
+            for (dst, src) in tip.iter_mut().zip("ISLEit".encode_utf16()) {
                 *dst = src;
             }
 
@@ -171,5 +259,22 @@ pub fn start_tray(tx: Sender<TrayAction>) {
                 DispatchMessageW(&msg);
             }
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        });
+        })
+        .ok();
+    if let Some(h) = handle {
+        *TRAY_JOIN.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+    }
+}
+
+/// Cleanly removes the tray icon (`NIM_DELETE`) and exits the tray message thread.
+pub fn stop_tray() {
+    let raw = TRAY_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    if let Some(h) = TRAY_JOIN.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let _ = h.join();
+    }
 }

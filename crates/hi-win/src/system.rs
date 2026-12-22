@@ -4,12 +4,14 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
 use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
@@ -18,12 +20,14 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WS_EX_LAYERED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, LWA_ALPHA, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows_core::PCWSTR;
+use windows_core::{PCWSTR, w};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemPulse {
@@ -130,11 +134,48 @@ pub fn poll_foreground(ignore_hwnd: isize) -> ForegroundInfo {
             let _ = windows::Win32::Foundation::CloseHandle(h);
         }
 
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(fg, &mut cls_buf);
+        let cls_name = if cls_len > 0 {
+            String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+        } else {
+            String::new()
+        };
+
+        let ignored_proc = [
+            "explorer",
+            "searchhost",
+            "rustyfiles",
+            "rustyfiles-shellguard",
+            "shellexperiencehost",
+            "startmenuexperiencehost",
+            "lockapp",
+            "textinputhost",
+            "isleit",
+            "hyperisle",
+        ]
+        .iter()
+        .any(|p| proc_name.eq_ignore_ascii_case(p));
+
+        let ignored_cls = [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "Shell_InputSwitchTopLevelWindow",
+        ]
+        .iter()
+        .any(|c| cls_name.eq_ignore_ascii_case(c));
+
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+
         let mut win_rect = RECT::default();
         let mut is_fullscreen = false;
         if GetWindowRect(fg, &mut win_rect).is_ok()
-            && !proc_name.eq_ignore_ascii_case("explorer")
-            && !proc_name.eq_ignore_ascii_case("SearchHost")
+            && !ignored_proc
+            && !ignored_cls
+            && !has_caption
         {
             let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
@@ -221,13 +262,133 @@ pub fn pick_color_dialog(owner_hwnd: isize, initial_hex: &str) -> Option<String>
 
 /// Opens a file, folder, or URL with the default Windows shell handler.
 pub fn shell_open(target: &str) {
+    let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
     let w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        ShellExecuteW(None, None, PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(w_verb.as_ptr()),
+            PCWSTR(w.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
     }
 }
 
-/// Enables or disables starting HyperIsle automatically with Windows (HKCU Run).
+/// Ensures `dir` exists and opens it via the user's default Folder shell handler (e.g. Rustyfiles),
+/// falling back to `explorer.exe` if `ShellExecuteW` fails.
+pub fn open_folder(dir: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let _ = std::fs::create_dir_all(dir);
+    let path_str = dir.to_string_lossy();
+    let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let w_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(w_verb.as_ptr()),
+            PCWSTR(w_path.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) > 32 {
+        return true;
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
+/// Reveals a file in its parent folder (or opens the folder directly if `path` is a directory).
+pub fn reveal_in_folder(path: &Path) {
+    if path.is_dir() {
+        let _ = open_folder(path);
+        return;
+    }
+    let arg = format!("/select,{}", path.display());
+    if std::process::Command::new("explorer.exe").arg(&arg).spawn().is_err()
+        && let Some(parent) = path.parent()
+    {
+        let _ = open_folder(parent);
+    }
+}
+
+/// Returns `true` when Windows is configured for Dark Mode apps.
+pub fn system_prefers_dark() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let mut val: u32 = 0;
+    let mut sz = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut sz),
+        )
+        .is_ok()
+    };
+    if ok { val == 0 } else { true }
+}
+
+/// Launches an add-on executable, script, or URL cleanly with its own working directory.
+pub fn launch_command(cmd: &str) {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let (exe_str, args_str): (&str, Option<&str>) = if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_q) = rest.find('"') {
+            let exe = &rest[..end_q];
+            let args = rest[end_q + 1..].trim();
+            (exe, if args.is_empty() { None } else { Some(args) })
+        } else {
+            (trimmed, None)
+        }
+    } else if Path::new(trimmed).exists()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        (trimmed, None)
+    } else if let Some((exe, args)) = trimmed.split_once(char::is_whitespace) {
+        (exe, Some(args.trim()))
+    } else {
+        (trimmed, None)
+    };
+
+    let p = Path::new(exe_str);
+    let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let w_path: Vec<u16> = exe_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let w_args: Option<Vec<u16>> =
+        args_str.map(|a| a.encode_utf16().chain(std::iter::once(0)).collect());
+    let w_dir: Option<Vec<u16>> = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty() && d.exists())
+        .map(|d| d.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect());
+    let args_ptr = w_args.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+    let dir_ptr = w_dir.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(w_verb.as_ptr()),
+            PCWSTR(w_path.as_ptr()),
+            args_ptr,
+            dir_ptr,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Enables or disables starting ISLEit automatically with Windows (HKCU Run).
 pub fn set_start_with_windows(enable: bool) -> bool {
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
@@ -237,7 +398,7 @@ pub fn set_start_with_windows(enable: bool) -> bool {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let name: Vec<u16> = "HyperIsle"
+    let name: Vec<u16> = "ISLEit"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -274,26 +435,34 @@ pub fn set_start_with_windows(enable: bool) -> bool {
     }
 }
 
-/// Click-through Zen dim overlay covering the primary monitor when Zen mode is active.
+/// Click-through Zen dim overlay covering the virtual desktop behind ISLEit when Zen mode is active.
+#[derive(Default)]
 pub struct ZenDimOverlay {
     hwnd: isize,
 }
 
-impl Default for ZenDimOverlay {
-    fn default() -> Self {
-        Self { hwnd: 0 }
-    }
-}
+static DIM_CLASS_REG: Once = Once::new();
 
 impl ZenDimOverlay {
-    pub fn set_active(&mut self, active: bool) {
+    pub fn set_active(&mut self, active: bool, below_hwnd: isize) {
         if active {
             if self.hwnd == 0 {
                 self.create();
             }
             if self.hwnd != 0 {
                 unsafe {
-                    let _ = ShowWindow(HWND(self.hwnd as *mut _), SW_SHOWNOACTIVATE);
+                    let h = HWND(self.hwnd as *mut _);
+                    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1920);
+                    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1080);
+                    let insert_after = if below_hwnd != 0 {
+                        HWND(below_hwnd as *mut _)
+                    } else {
+                        HWND_TOPMOST
+                    };
+                    let _ = SetWindowPos(h, Some(insert_after), vx, vy, vw, vh, SWP_NOACTIVATE);
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                 }
             }
         } else if self.hwnd != 0 {
@@ -304,33 +473,47 @@ impl ZenDimOverlay {
     }
 
     fn create(&mut self) {
+        unsafe extern "system" fn zen_dim_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: windows::Win32::Foundation::WPARAM,
+            lp: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         unsafe {
-            let class: Vec<u16> = "Static\0".encode_utf16().collect();
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            DIM_CLASS_REG.call_once(|| {
+                let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(zen_dim_wnd_proc),
+                    hInstance: hinst.into(),
+                    hbrBackground: black,
+                    lpszClassName: w!("ISLEitZenDim"),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+            });
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1920);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1080);
             let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             if let Ok(hwnd) = CreateWindowExW(
                 ex,
-                PCWSTR(class.as_ptr()),
+                w!("ISLEitZenDim"),
                 None,
                 WS_POPUP,
-                0,
-                0,
-                1920,
-                1080,
+                vx,
+                vy,
+                vw,
+                vh,
                 None,
                 None,
-                None,
+                Some(hinst.into()),
                 None,
             ) {
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 115, LWA_ALPHA);
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    3840,
-                    2160,
-                    SWP_NOACTIVATE,
-                );
                 self.hwnd = hwnd.0 as isize;
             }
         }

@@ -1,4 +1,4 @@
-// hyperglass.hlsl - Liquid HyperGlass shader for HyperIsle
+// hyperglass.hlsl - Liquid HyperGlass shader for ISLEit
 // Optical refraction (IOR 1.5), Jimenez 13-tap mip frost, chromatic dispersion,
 // adaptive specular rim, soft outer drop shadow, and seamless Notch <-> Floating morph.
 
@@ -92,6 +92,47 @@ float2 sdIslandGrad(float2 p, float2 b, float rBottom, float rTop)
     float2 g = float2(dx, dy);
     float len = length(g);
     return (len > 1e-4) ? (g / len) : float2(0.0, 1.0);
+}
+
+// Ported from libraries.dev BorderBeamKit (borderPathCoord): arc-length perimeter coordinate.
+// Returns float3(s, d, P): s = clockwise arc length from top-center, d = distance inside, P = perimeter.
+float3 borderPathCoord(float2 rel, float2 halfSize, float r)
+{
+    float ex = max(halfSize.x - r, 0.0);
+    float ey = max(halfSize.y - r, 0.0);
+    float arc = 0.5 * 3.14159265 * r;
+    float P = max(4.0 * ex + 4.0 * ey + 4.0 * arc, 1.0);
+    float halfPi = 0.5 * 3.14159265;
+    float x = rel.x;
+    float y = rel.y;
+    float ax = abs(x);
+    float ay = abs(y);
+
+    if (ax > ex && ay > ey)
+    {
+        float2 k = float2((x >= 0.0) ? ex : -ex, (y >= 0.0) ? ey : -ey);
+        float2 v = rel - k;
+        float d = r - length(v);
+        float a;
+        float base;
+        if (x >= 0.0 && y < 0.0)       { a = atan2(v.x, -v.y);  base = ex; }
+        else if (x >= 0.0)             { a = atan2(v.y, v.x);   base = ex + arc + 2.0 * ey; }
+        else if (y >= 0.0)             { a = atan2(-v.x, v.y);  base = 3.0 * ex + 2.0 * arc + 2.0 * ey; }
+        else                           { a = atan2(-v.y, -v.x); base = 3.0 * ex + 3.0 * arc + 4.0 * ey; }
+        return float3(base + r * clamp(a, 0.0, halfPi), d, P);
+    }
+
+    bool vertBand = (ax > ex) ? true : ((ay > ey) ? false : ((halfSize.x - ax) < (halfSize.y - ay)));
+    if (vertBand)
+    {
+        if (x >= 0.0) return float3(ex + arc + (y + ey), halfSize.x - x, P);
+        return float3(3.0 * ex + 3.0 * arc + 2.0 * ey + (ey - y), x + halfSize.x, P);
+    }
+    if (y < 0.0)
+    {
+        return float3((x >= 0.0) ? x : P + x, y + halfSize.y, P);
+    }
+    return float3(ex + 2.0 * arc + 2.0 * ey + (ex - x), halfSize.y - y, P);
 }
 
 float3 sampleFrost(float2 px, float lod)
@@ -216,6 +257,21 @@ float4 PSGlass(VSOut i) : SV_Target
         float rimGlow = exp(-pow(depthIn / 2.2, 2.0)) * 0.85 * uGlow.w * notchTopGlowMask;
         float innerBounce = exp(-depthIn / 10.0) * 0.16 * uGlow.w * notchTopGlowMask;
         col = saturate(col + uGlow.rgb * (rimGlow + innerBounce));
+    }
+
+    // Traveling Border Beam specular highlight (ported from libraries.dev BorderBeam)
+    if (uPass.y > 0.005)
+    {
+        float3 bp = borderPathCoord(pCss, uShape.xy, rBottom);
+        float sFrac = frac(bp.x / bp.z);
+        float d1 = abs(frac(sFrac - uPass.x + 0.5) - 0.5);
+        float d2 = abs(frac(sFrac - uPass.x) - 0.5);
+        float beamA = exp(-pow(d1 / 0.085, 2.0));
+        float beamB = exp(-pow(d2 / 0.065, 2.0)) * 0.42;
+        float rimMask = exp(-pow(depthIn / 2.6, 2.0)) * notchTopRimMask;
+        float scatter = exp(-depthIn / 12.0) * 0.12 * notchTopRimMask;
+        float3 beamCol = lerp(float3(1.0, 0.98, 0.95), max(uGlow.rgb, float3(0.95, 0.72, 0.72)), 0.45);
+        col = saturate(col + beamCol * ((beamA + beamB) * (0.48 * rimMask + scatter) * uPass.y));
     }
 
     // Premultiplied alpha composite with outer drop shadow + colored silhouette halo

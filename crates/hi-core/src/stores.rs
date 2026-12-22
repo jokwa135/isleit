@@ -1,7 +1,6 @@
 //! Local persistent stores: Clipboard History, Scratchpad Notes, Notification Inbox, and File Shelf.
 
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -104,6 +103,11 @@ impl ClipboardStore {
         } else {
             format!("{} files", files.len())
         };
+        let preserved_pin = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .is_some_and(|i| i.pinned);
         self.items.retain(|i| i.id != id);
         self.items.insert(
             0,
@@ -112,7 +116,7 @@ impl ClipboardStore {
                 kind: ClipKind::Files,
                 text: label,
                 files,
-                pinned: false,
+                pinned: preserved_pin,
                 copied_at: Utc::now(),
             },
         );
@@ -129,6 +133,11 @@ impl ClipboardStore {
 
     pub fn remove(&mut self, id: &str) {
         self.items.retain(|i| i.id != id);
+        let _ = atomic_write(&self.path, &self.items);
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
         let _ = atomic_write(&self.path, &self.items);
     }
 
@@ -244,12 +253,19 @@ pub struct InboxStore {
     pub items: Vec<NotificationItem>,
     pub max_items: usize,
     path: PathBuf,
+    dismissed_path: PathBuf,
+    dismissed_ids: Vec<u64>,
 }
 
 impl InboxStore {
     pub fn load(data_dir: &Path, max_items: usize) -> Self {
         let path = data_dir.join("inbox.json");
+        let dismissed_path = data_dir.join("inbox_dismissed.json");
         let items: Vec<NotificationItem> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let dismissed_ids: Vec<u64> = std::fs::read(&dismissed_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -257,11 +273,23 @@ impl InboxStore {
             items,
             max_items: max_items.max(20),
             path,
+            dismissed_path,
+            dismissed_ids,
+        }
+    }
+
+    fn record_dismissed(&mut self, id: u64) {
+        if !self.dismissed_ids.contains(&id) {
+            self.dismissed_ids.push(id);
+            if self.dismissed_ids.len() > 500 {
+                let excess = self.dismissed_ids.len() - 500;
+                self.dismissed_ids.drain(..excess);
+            }
         }
     }
 
     pub fn upsert(&mut self, item: NotificationItem) -> bool {
-        if self.items.iter().any(|n| n.id == item.id) {
+        if self.dismissed_ids.contains(&item.id) || self.items.iter().any(|n| n.id == item.id) {
             return false;
         }
         self.items.insert(0, item);
@@ -271,8 +299,19 @@ impl InboxStore {
     }
 
     pub fn dismiss(&mut self, id: u64) {
+        self.record_dismissed(id);
         self.items.retain(|n| n.id != id);
         let _ = atomic_write(&self.path, &self.items);
+        let _ = atomic_write(&self.dismissed_path, &self.dismissed_ids);
+    }
+
+    pub fn mark_read(&mut self, id: u64) {
+        if let Some(n) = self.items.iter_mut().find(|n| n.id == id)
+            && !n.read
+        {
+            n.read = true;
+            let _ = atomic_write(&self.path, &self.items);
+        }
     }
 
     pub fn mark_all_read(&mut self) {
@@ -283,8 +322,13 @@ impl InboxStore {
     }
 
     pub fn clear(&mut self) {
+        let ids: Vec<u64> = self.items.iter().map(|n| n.id).collect();
+        for id in ids {
+            self.record_dismissed(id);
+        }
         self.items.clear();
         let _ = atomic_write(&self.path, &self.items);
+        let _ = atomic_write(&self.dismissed_path, &self.dismissed_ids);
     }
 
     pub fn unread_count(&self) -> usize {
@@ -366,24 +410,78 @@ impl ShelfStore {
         let _ = atomic_write(&self.path, &self.items);
     }
 
-    /// Zips all regular files currently on the shelf into `dest_zip`.
+    /// Zips all files and directories currently on the shelf into `dest_zip` (streaming, deduplicated).
     pub fn quick_zip(&self, dest_zip: &Path) -> anyhow::Result<usize> {
         let file = std::fs::File::create(dest_zip)?;
         let mut writer = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
+        let mut used_names = HashSet::new();
         let mut count = 0usize;
         for item in &self.items {
             if item.path.is_file() {
-                writer.start_file(&item.name, opts)?;
-                let data = std::fs::read(&item.path)?;
-                writer.write_all(&data)?;
+                let archive_name = unique_archive_name(&item.name, &mut used_names);
+                writer.start_file(&archive_name, opts)?;
+                let mut f = std::fs::File::open(&item.path)?;
+                std::io::copy(&mut f, &mut writer)?;
                 count += 1;
+            } else if item.path.is_dir() {
+                let root_name = unique_archive_name(&item.name, &mut used_names);
+                zip_dir_recursive(&item.path, &root_name, &mut writer, opts, &mut count)?;
             }
         }
         writer.finish()?;
+        if count == 0 {
+            let _ = std::fs::remove_file(dest_zip);
+        }
         Ok(count)
     }
+}
+
+fn unique_archive_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let path = Path::new(base);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(base);
+    let ext = path.extension().and_then(|s| s.to_str());
+    let mut n = 2usize;
+    loop {
+        let cand = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn zip_dir_recursive(
+    dir: &Path,
+    prefix: &str,
+    writer: &mut zip::ZipWriter<std::fs::File>,
+    opts: zip::write::SimpleFileOptions,
+    count: &mut usize,
+) -> anyhow::Result<()> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+        let arc_path = format!("{prefix}/{name}");
+        if p.is_file() {
+            writer.start_file(&arc_path, opts)?;
+            let mut f = std::fs::File::open(&p)?;
+            std::io::copy(&mut f, writer)?;
+            *count += 1;
+        } else if p.is_dir() {
+            zip_dir_recursive(&p, &arc_path, writer, opts, count)?;
+        }
+    }
+    Ok(())
 }
 
 /// Formats a byte count into a compact human-readable string.
@@ -426,9 +524,9 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("hi-clip-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let mut store = ClipboardStore::load(&tmp, 20);
-        assert!(store.push_text("hello hyperisle".into()));
+        assert!(store.push_text("hello isleit".into()));
         assert!(store.push_text("rustyfiles glass".into()));
-        assert!(store.push_text("hello hyperisle".into()));
+        assert!(store.push_text("hello isleit".into()));
         assert_eq!(store.items.len(), 2);
 
         let id = store.items[1].id.clone();
@@ -445,13 +543,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let f1 = tmp.join("a.txt");
-        std::fs::write(&f1, b"hyperisle shelf payload").unwrap();
+        std::fs::write(&f1, b"isleit shelf payload").unwrap();
 
         let mut shelf = ShelfStore::load(&tmp);
         assert_eq!(shelf.add_paths(&[f1]), 1);
         let zip_path = tmp.join("bundle.zip");
         assert_eq!(shelf.quick_zip(&zip_path).unwrap(), 1);
         assert!(zip_path.is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clipboard_clear_persists() {
+        let tmp = std::env::temp_dir().join(format!("hi-clip-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut store = ClipboardStore::load(&tmp, 20);
+        assert!(store.push_text("one".into()));
+        assert!(store.push_text("two".into()));
+        store.clear();
+        assert!(store.items.is_empty());
+
+        let reloaded = ClipboardStore::load(&tmp, 20);
+        assert!(reloaded.items.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inbox_dismiss_persists_across_reload_and_upsert() {
+        let tmp = std::env::temp_dir().join(format!("hi-inbox-dismiss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let item = NotificationItem {
+            id: 42,
+            app_name: "TestApp".into(),
+            title: "Hello".into(),
+            body: "Body".into(),
+            received_at: Utc::now(),
+            read: false,
+        };
+        let mut inbox = InboxStore::load(&tmp, 20);
+        assert!(inbox.upsert(item.clone()));
+        inbox.dismiss(42);
+        assert!(inbox.items.is_empty());
+        assert!(!inbox.upsert(item.clone()));
+
+        let mut reloaded = InboxStore::load(&tmp, 20);
+        assert!(!reloaded.upsert(item));
+        assert!(reloaded.items.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shelf_quick_zip_handles_recursive_dir_and_duplicate_basenames() {
+        let tmp = std::env::temp_dir().join(format!("hi-shelf-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let d1 = tmp.join("one");
+        let d2 = tmp.join("two");
+        let sub = d1.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let f1 = d1.join("same.txt");
+        let f2 = d2.join("same.txt");
+        let f3 = sub.join("inner.txt");
+        std::fs::write(&f1, b"first").unwrap();
+        std::fs::write(&f2, b"second").unwrap();
+        std::fs::write(&f3, b"nested").unwrap();
+
+        let mut shelf = ShelfStore::load(&tmp);
+        assert_eq!(shelf.add_paths(&[d1, f2]), 2);
+        let zip_path = tmp.join("rec.zip");
+        let packed = shelf.quick_zip(&zip_path).unwrap();
+        assert_eq!(packed, 3);
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 3);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

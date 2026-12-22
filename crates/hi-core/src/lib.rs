@@ -1,5 +1,5 @@
 //! `hi-core`: Platform-independent domain models, spring physics, Focus/Zen engine,
-//! local persistent stores, coding agent hub, and JSON-RPC IPC for HyperIsle.
+//! local persistent stores, coding agent hub, and JSON-RPC IPC for ISLEit.
 
 pub mod agents;
 pub mod focus;

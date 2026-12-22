@@ -4,15 +4,15 @@ members = [
     "crates/hi-core",
     "crates/hi-glass",
     "crates/hi-win",
-    "crates/hyperisle",
+    "crates/isleit",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["Joshua Santillan <jokwa135@users.noreply.github.com>"]
-repository = "https://github.com/jokwa135/hyperisle"
+repository = "https://github.com/jokwa135/isleit"
 description = "HyperGlass Dynamic Island companion for Windows and Rustyfiles add-on"
 publish = false
 
@@ -21,22 +21,18 @@ hi-core = { path = "crates/hi-core" }
 hi-glass = { path = "crates/hi-glass" }
 hi-win = { path = "crates/hi-win" }
 
-gpui-kit = "=0.9.0"
-gpui-pre-windows = "=0.3.11"
 anyhow = "1"
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
-futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
-raw-window-handle = "0.6"
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 windows = { version = "0.62", features = [
@@ -57,12 +53,14 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -81,6 +79,7 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
@@ -90,6 +89,7 @@ windows = { version = "0.62", features = [
 ] }
 windows-core = "0.62"
 windows-collections = "0.3"
+windows-numerics = "0.3"
 
 [profile.dev]
 debug = "line-tables-only"
@@ -111,6 +111,3 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
-
-[patch.crates-io]
-gpui-pre-windows = { git = "https://github.com/gelenmedya/gpui-pre-windows", rev = "1e3946ea877dc2e5771ed658e0ba8ab8e18e980a" }

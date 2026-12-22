@@ -118,29 +118,36 @@ impl ActivityHub {
     }
 
     pub fn record_event(&self, ev: AgentEventPayload) {
-        let mut map = self.sessions.write();
-        let entry = map.entry(ev.session_id.clone()).or_insert_with(|| AgentSession {
-            id: ev.session_id.clone(),
-            kind: ev.kind.clone(),
-            title: ev.kind.display_name().to_string(),
-            detail: String::new(),
-            status: ev.status,
-            cwd: ev.cwd.clone(),
-            updated_at: Utc::now(),
-            pending_question: None,
-        });
-        entry.kind = ev.kind;
-        if !ev.title.is_empty() {
-            entry.title = ev.title;
+        let mut stale_ask_id = None;
+        {
+            let mut map = self.sessions.write();
+            let entry = map.entry(ev.session_id.clone()).or_insert_with(|| AgentSession {
+                id: ev.session_id.clone(),
+                kind: ev.kind.clone(),
+                title: ev.kind.display_name().to_string(),
+                detail: String::new(),
+                status: ev.status,
+                cwd: ev.cwd.clone(),
+                updated_at: Utc::now(),
+                pending_question: None,
+            });
+            entry.kind = ev.kind;
+            if !ev.title.is_empty() {
+                entry.title = ev.title;
+            }
+            entry.detail = ev.detail;
+            entry.status = ev.status;
+            if ev.cwd.is_some() {
+                entry.cwd = ev.cwd;
+            }
+            entry.updated_at = Utc::now();
+            if ev.status != AgentStatus::WaitingForInput {
+                stale_ask_id = entry.pending_question.take().map(|q| q.ask_id);
+            }
+            prune_sessions(&mut map);
         }
-        entry.detail = ev.detail;
-        entry.status = ev.status;
-        if ev.cwd.is_some() {
-            entry.cwd = ev.cwd;
-        }
-        entry.updated_at = Utc::now();
-        if ev.status != AgentStatus::WaitingForInput {
-            entry.pending_question = None;
+        if let Some(id) = stale_ask_id {
+            self.waiters.write().remove(&id);
         }
     }
 
@@ -152,22 +159,29 @@ impl ActivityHub {
         reply_tx: Sender<String>,
     ) {
         let ask_id = question.ask_id.clone();
+        let replaced_ask_id;
         self.waiters.write().insert(ask_id, reply_tx);
-        let mut map = self.sessions.write();
-        let entry = map.entry(session_id.clone()).or_insert_with(|| AgentSession {
-            id: session_id,
-            kind: kind.clone(),
-            title: kind.display_name().to_string(),
-            detail: question.prompt.clone(),
-            status: AgentStatus::WaitingForInput,
-            cwd: None,
-            updated_at: Utc::now(),
-            pending_question: None,
-        });
-        entry.status = AgentStatus::WaitingForInput;
-        entry.detail = question.prompt.clone();
-        entry.pending_question = Some(question);
-        entry.updated_at = Utc::now();
+        {
+            let mut map = self.sessions.write();
+            let entry = map.entry(session_id.clone()).or_insert_with(|| AgentSession {
+                id: session_id,
+                kind: kind.clone(),
+                title: kind.display_name().to_string(),
+                detail: question.prompt.clone(),
+                status: AgentStatus::WaitingForInput,
+                cwd: None,
+                updated_at: Utc::now(),
+                pending_question: None,
+            });
+            entry.status = AgentStatus::WaitingForInput;
+            entry.detail = question.prompt.clone();
+            replaced_ask_id = entry.pending_question.replace(question).map(|q| q.ask_id);
+            entry.updated_at = Utc::now();
+            prune_sessions(&mut map);
+        }
+        if let Some(old_id) = replaced_ask_id {
+            self.waiters.write().remove(&old_id);
+        }
     }
 
     pub fn answer_question(&self, ask_id: &str, answer: String) -> bool {
@@ -189,7 +203,7 @@ impl ActivityHub {
 
     pub fn sessions(&self) -> Vec<AgentSession> {
         let mut list: Vec<AgentSession> = self.sessions.read().values().cloned().collect();
-        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         list
     }
 
@@ -202,7 +216,9 @@ impl ActivityHub {
     }
 
     pub fn upsert_activity(&self, act: LiveActivity) {
-        self.activities.write().insert(act.id.clone(), act);
+        let mut map = self.activities.write();
+        map.insert(act.id.clone(), act);
+        prune_activities(&mut map);
     }
 
     pub fn remove_activity(&self, id: &str) {
@@ -211,8 +227,37 @@ impl ActivityHub {
 
     pub fn activities(&self) -> Vec<LiveActivity> {
         let mut list: Vec<LiveActivity> = self.activities.read().values().cloned().collect();
-        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         list
+    }
+}
+
+fn prune_sessions(map: &mut HashMap<String, AgentSession>) {
+    let cutoff = Utc::now() - chrono::Duration::hours(6);
+    map.retain(|_, s| s.updated_at >= cutoff || s.status == AgentStatus::WaitingForInput);
+    while map.len() > 32 {
+        let oldest = map
+            .iter()
+            .filter(|(_, s)| s.status != AgentStatus::WaitingForInput)
+            .min_by_key(|(_, s)| s.updated_at)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest {
+            map.remove(&k);
+        } else {
+            break;
+        }
+    }
+}
+
+fn prune_activities(map: &mut HashMap<String, LiveActivity>) {
+    let cutoff = Utc::now() - chrono::Duration::hours(1);
+    map.retain(|_, a| a.updated_at >= cutoff);
+    while map.len() > 32 {
+        if let Some(k) = map.iter().min_by_key(|(_, a)| a.updated_at).map(|(k, _)| k.clone()) {
+            map.remove(&k);
+        } else {
+            break;
+        }
     }
 }
 

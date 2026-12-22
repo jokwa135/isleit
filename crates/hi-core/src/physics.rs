@@ -76,18 +76,26 @@ pub struct IslandMotion {
 
 impl IslandMotion {
     pub fn new(shape: IslandShape) -> Self {
-        let (gap, notch) = match shape {
-            IslandShape::Notch => (0.0, 1.0),
-            IslandShape::Floating => (10.0, 0.0),
+        let (gap, notch, h, r) = match shape {
+            IslandShape::Notch => (0.0, 1.0, 34.0, 16.0),
+            IslandShape::Floating => (10.0, 0.0, 34.0, 17.0),
+            IslandShape::Minimal => (0.0, 1.0, 26.0, 11.0),
+            IslandShape::Dock => (8.0, 0.0, 38.0, 13.0),
         };
         Self {
-            width: Spring::new(192.0, 420.0, 23.0),
-            height: Spring::new(34.0, 420.0, 23.0),
-            top_gap: Spring::new(gap, 360.0, 22.0),
-            corner_radius: Spring::new(16.0, 340.0, 22.0),
-            notch_factor: Spring::new(notch, 320.0, 22.0),
-            opacity: Spring::new(1.0, 300.0, 24.0),
+            width: Spring::new(208.0, 440.0, 26.0),
+            height: Spring::new(h, 440.0, 26.0),
+            top_gap: Spring::new(gap, 380.0, 25.0),
+            corner_radius: Spring::new(r, 360.0, 24.0),
+            notch_factor: Spring::new(notch, 340.0, 24.0),
+            opacity: Spring::new(1.0, 320.0, 26.0),
         }
+    }
+
+    /// Gives the island a subtle velocity kick for tactile live notifications or plugin pulses.
+    pub fn kick_pulse(&mut self, dx: f32, dy: f32) {
+        self.width.velocity += dx;
+        self.height.velocity += dy;
     }
 
     /// Updates spring targets for the desired pose, shape, and tailored expanded dimensions.
@@ -108,27 +116,43 @@ impl IslandMotion {
                 self.opacity.set_target(0.0);
             }
             IslandPose::Compact => {
-                self.width.set_target(compact_width.clamp(176.0, 320.0));
-                self.height.set_target(34.0);
                 match shape {
                     IslandShape::Notch => {
+                        self.width.set_target(compact_width.clamp(184.0, 330.0));
+                        self.height.set_target(34.0);
                         self.top_gap.set_target(0.0);
                         self.notch_factor.set_target(1.0);
                         self.corner_radius.set_target(16.0);
                     }
                     IslandShape::Floating => {
+                        self.width.set_target(compact_width.clamp(184.0, 330.0));
+                        self.height.set_target(34.0);
                         self.top_gap.set_target(8.0);
                         self.notch_factor.set_target(0.0);
                         self.corner_radius.set_target(17.0);
+                    }
+                    IslandShape::Minimal => {
+                        self.width.set_target((compact_width + 24.0).clamp(210.0, 360.0));
+                        self.height.set_target(26.0);
+                        self.top_gap.set_target(0.0);
+                        self.notch_factor.set_target(1.0);
+                        self.corner_radius.set_target(11.0);
+                    }
+                    IslandShape::Dock => {
+                        self.width.set_target((compact_width + 32.0).clamp(220.0, 360.0));
+                        self.height.set_target(38.0);
+                        self.top_gap.set_target(8.0);
+                        self.notch_factor.set_target(0.0);
+                        self.corner_radius.set_target(13.0);
                     }
                 }
                 self.opacity.set_target(1.0);
             }
             IslandPose::Expanded => {
-                self.width.set_target(expanded_size.0.clamp(340.0, 440.0));
-                self.height.set_target(expanded_size.1.clamp(150.0, 272.0));
+                self.width.set_target(expanded_size.0.clamp(360.0, 456.0));
+                self.height.set_target(expanded_size.1.clamp(164.0, 276.0));
                 match shape {
-                    IslandShape::Notch => {
+                    IslandShape::Notch | IslandShape::Minimal => {
                         self.top_gap.set_target(0.0);
                         self.notch_factor.set_target(1.0);
                         self.corner_radius.set_target(24.0);
@@ -137,6 +161,11 @@ impl IslandMotion {
                         self.top_gap.set_target(10.0);
                         self.notch_factor.set_target(0.0);
                         self.corner_radius.set_target(26.0);
+                    }
+                    IslandShape::Dock => {
+                        self.top_gap.set_target(10.0);
+                        self.notch_factor.set_target(0.0);
+                        self.corner_radius.set_target(18.0);
                     }
                 }
                 self.opacity.set_target(1.0);

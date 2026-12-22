@@ -1,0 +1,224 @@
+//! Shared runtime state connecting background pollers, IPC, plugins, and the native D3D11 + DirectWrite island.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use hi_core::agents::ActivityHub;
+use hi_core::focus::FocusEngine;
+use hi_core::ipc::{IpcCommand, LivePluginCard, LiveToast};
+use hi_core::physics::{IslandMotion, IslandPose};
+use hi_core::settings::Settings;
+use hi_core::stores::{ClipboardStore, InboxStore, NotesStore, ShelfStore};
+use hi_win::audio::{AudioSnapshot, ZenNoiseSynth};
+use hi_win::battray::BatteryDeviceInfo;
+use hi_win::media::MediaSnapshot;
+use hi_win::privacy::PrivacyStatus;
+use hi_win::system::{ForegroundInfo, SystemPulse, ZenDimOverlay};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidgetTab {
+    Live,
+    Media,
+    Battery,
+    Focus,
+    Mixer,
+    Shelf,
+    Clipboard,
+    Notes,
+    Inbox,
+    Plugins,
+    Clock,
+}
+
+impl WidgetTab {
+    pub const ALL: &'static [WidgetTab] = &[
+        Self::Live,
+        Self::Media,
+        Self::Battery,
+        Self::Focus,
+        Self::Mixer,
+        Self::Shelf,
+        Self::Clipboard,
+        Self::Notes,
+        Self::Inbox,
+        Self::Plugins,
+        Self::Clock,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Media => "media",
+            Self::Battery => "battery",
+            Self::Focus => "focus",
+            Self::Mixer => "mixer",
+            Self::Shelf => "shelf",
+            Self::Clipboard => "clipboard",
+            Self::Notes => "notes",
+            Self::Inbox => "inbox",
+            Self::Plugins => "plugins",
+            Self::Clock => "clock",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Live => "Live",
+            Self::Media => "Media",
+            Self::Battery => "Battery",
+            Self::Focus => "Focus",
+            Self::Mixer => "Mixer",
+            Self::Shelf => "Shelf",
+            Self::Clipboard => "Clips",
+            Self::Notes => "Notes",
+            Self::Inbox => "Inbox",
+            Self::Plugins => "Add-ons",
+            Self::Clock => "Clock",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "live" | "home" | "dashboard" => Some(Self::Live),
+            "media" | "music" => Some(Self::Media),
+            "battery" | "battray" | "power" => Some(Self::Battery),
+            "focus" | "zen" | "timer" => Some(Self::Focus),
+            "mixer" | "volume" | "audio" => Some(Self::Mixer),
+            "shelf" | "files" => Some(Self::Shelf),
+            "clipboard" | "clips" => Some(Self::Clipboard),
+            "notes" => Some(Self::Notes),
+            "inbox" | "notifications" => Some(Self::Inbox),
+            "plugins" | "addons" | "agents" => Some(Self::Plugins),
+            "clock" | "pulse" => Some(Self::Clock),
+            _ => None,
+        }
+    }
+}
+
+pub enum BgUpdate {
+    Media(MediaSnapshot),
+    Audio(AudioSnapshot),
+    AudioPeak(f32),
+    Privacy(PrivacyStatus),
+    Pulse(SystemPulse),
+    Foreground(ForegroundInfo),
+    ClipboardText(String),
+    ClipboardFiles(Vec<String>),
+    Notifications(Vec<hi_core::stores::NotificationItem>),
+    BatTray(Vec<BatteryDeviceInfo>),
+    PluginCards(Vec<LivePluginCard>),
+    PluginsReloaded(Vec<hi_core::settings::PluginEntry>),
+    Ipc(IpcCommand),
+    Tray(hi_win::tray::TrayAction),
+}
+
+pub struct IslandRuntime {
+    pub data_dir: PathBuf,
+    pub settings: Settings,
+    pub pose: IslandPose,
+    pub motion: IslandMotion,
+    pub active_tab: WidgetTab,
+    pub focus: FocusEngine,
+    pub clipboard: ClipboardStore,
+    pub notes: NotesStore,
+    pub inbox: InboxStore,
+    pub shelf: ShelfStore,
+    pub media: MediaSnapshot,
+    pub audio: AudioSnapshot,
+    pub privacy: PrivacyStatus,
+    pub pulse: SystemPulse,
+    pub foreground: ForegroundInfo,
+    pub hub: Arc<ActivityHub>,
+    pub battery_devices: Vec<BatteryDeviceInfo>,
+    pub live_cards: Vec<LivePluginCard>,
+    pub active_toast: Option<(LiveToast, Instant)>,
+    pub zen_synth: ZenNoiseSynth,
+    pub zen_dim: ZenDimOverlay,
+    pub bg_rx: Receiver<BgUpdate>,
+    pub bg_tx: Sender<BgUpdate>,
+}
+
+impl IslandRuntime {
+    pub fn new(data_dir: PathBuf, hub: Arc<ActivityHub>) -> Self {
+        let settings = Settings::load_with_system_dark(
+            &data_dir,
+            hi_win::system::system_prefers_dark(),
+        );
+        let motion = IslandMotion::new(settings.shape);
+        let focus = FocusEngine::from_settings(&settings, &data_dir);
+        let clipboard = ClipboardStore::load(&data_dir, settings.max_clipboard_items);
+        let notes = NotesStore::load(&data_dir);
+        let inbox = InboxStore::load(&data_dir, settings.max_inbox_items);
+        let shelf = ShelfStore::load(&data_dir);
+        let (bg_tx, bg_rx) = unbounded();
+
+        Self {
+            data_dir,
+            settings,
+            pose: IslandPose::Compact,
+            motion,
+            active_tab: WidgetTab::Live,
+            focus,
+            clipboard,
+            notes,
+            inbox,
+            shelf,
+            media: MediaSnapshot::default(),
+            audio: AudioSnapshot::default(),
+            privacy: PrivacyStatus::default(),
+            pulse: SystemPulse::default(),
+            foreground: ForegroundInfo::default(),
+            hub,
+            battery_devices: Vec::new(),
+            live_cards: Vec::new(),
+            active_toast: None,
+            zen_synth: ZenNoiseSynth::new(),
+            zen_dim: ZenDimOverlay::default(),
+            bg_rx,
+            bg_tx,
+        }
+    }
+
+    pub fn enabled_tabs(&self) -> Vec<WidgetTab> {
+        let has_addons = self.settings.plugins.iter().any(|p| p.enabled)
+            || !self.hub.activities().is_empty();
+        let mut tabs: Vec<WidgetTab> = WidgetTab::ALL
+            .iter()
+            .copied()
+            .filter(|t| {
+                if *t == WidgetTab::Plugins {
+                    has_addons && self.settings.is_widget_enabled(t.key())
+                } else {
+                    self.settings.is_widget_enabled(t.key())
+                }
+            })
+            .collect();
+        if tabs.is_empty() {
+            tabs.push(WidgetTab::Live);
+        }
+        tabs
+    }
+
+    pub fn upsert_live_card(&mut self, card: LivePluginCard) {
+        if let Some(existing) = self.live_cards.iter_mut().find(|c| c.id == card.id) {
+            *existing = card;
+        } else {
+            self.live_cards.push(card);
+        }
+    }
+
+    pub fn remove_live_card(&mut self, id: &str) {
+        self.live_cards.retain(|c| c.id != id);
+    }
+
+    pub fn sync_zen_outputs(&mut self, island_hwnd: isize) {
+        self.zen_synth.set(self.focus.effective_noise(), self.focus.noise_volume);
+        let dim = self.focus.effective_dim();
+        self.zen_dim.set_active(dim, island_hwnd);
+        if dim {
+            hi_glass::island_win::ensure_topmost(island_hwnd);
+        }
+    }
+}

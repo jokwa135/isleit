@@ -1,0 +1,44 @@
+name: Release & Cross-Platform Check
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  core-cross-platform:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test cross-platform hi-core
+        run: cargo test -p hi-core
+
+  windows-release:
+    needs: core-cross-platform
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release -p isleit
+      - name: Build Windows portable ZIP and Inno Setup installer
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          if (-not $ver) { $ver = "0.2.0" }
+          .\installer\build-win-dist.ps1 -Version $ver
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: isleit-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/SHA256SUMS.txt

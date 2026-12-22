@@ -12,16 +12,16 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
     D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ,
     D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_VIEW_DESC,
     D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_RTV,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer,
-    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_USAGE_STAGING, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -38,6 +38,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows_core::Interface;
 
+use crate::canvas::{Canvas, UiGpuRenderer};
 use crate::{GlassOptions, LookParams};
 
 const SHADER_SRC: &str = include_str!("hyperglass.hlsl");
@@ -64,6 +65,7 @@ pub struct GpuRenderer {
     ctx: ID3D11DeviceContext,
     factory: IDXGIFactory2,
     dcomp: IDCompositionDevice,
+    ui: UiGpuRenderer,
     vs: ID3D11VertexShader,
     ps_crop: ID3D11PixelShader,
     ps_down: ID3D11PixelShader,
@@ -73,9 +75,10 @@ pub struct GpuRenderer {
     dupl: Option<IDXGIOutputDuplication>,
     desktop_copy: Option<ID3D11Texture2D>,
     desktop_srv: Option<ID3D11ShaderResourceView>,
+    fallback_srv: ID3D11ShaderResourceView,
     desktop_size: (u32, u32),
     desktop_origin: (i32, i32),
-    luma_staging: Option<ID3D11Texture2D>,
+    desktop_gen: u64,
 }
 
 pub struct WindowSurface {
@@ -90,6 +93,9 @@ pub struct WindowSurface {
     pub region_rtvs: Vec<ID3D11RenderTargetView>,
     pub region_srvs: Vec<ID3D11ShaderResourceView>,
     pub region_size: (u32, u32),
+    pub last_desktop_gen: u64,
+    pub last_crop_key: Option<(i32, i32, u32, u32)>,
+    pub luma_staging: Option<ID3D11Texture2D>,
     pub luma: f32,
     pub last_luma_read: std::time::Instant,
 }
@@ -191,11 +197,35 @@ impl GpuRenderer {
             let mut cb = None;
             device.CreateBuffer(&cb_desc, None, Some(&mut cb))?;
 
+            let fb_pixel: [u8; 4] = [26, 24, 24, 255]; // BGRA dark neutral
+            let fb_desc = D3D11_TEXTURE2D_DESC {
+                Width: 1,
+                Height: 1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let fb_init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: fb_pixel.as_ptr() as *const _,
+                SysMemPitch: 4,
+                SysMemSlicePitch: 4,
+            };
+            let mut fb_tex = None;
+            device.CreateTexture2D(&fb_desc, Some(&fb_init), Some(&mut fb_tex))?;
+            let mut fb_srv = None;
+            device.CreateShaderResourceView(&fb_tex.unwrap(), None, Some(&mut fb_srv))?;
+
+            let ui = UiGpuRenderer::new(&device, &ctx)?;
             let mut renderer = Self {
                 device,
                 ctx,
                 factory,
                 dcomp,
+                ui,
                 vs: vs.unwrap(),
                 ps_crop: ps_crop.unwrap(),
                 ps_down: ps_down.unwrap(),
@@ -205,9 +235,10 @@ impl GpuRenderer {
                 dupl: None,
                 desktop_copy: None,
                 desktop_srv: None,
+                fallback_srv: fb_srv.unwrap(),
                 desktop_size: (0, 0),
                 desktop_origin: (0, 0),
-                luma_staging: None,
+                desktop_gen: 0,
             };
             let _ = renderer.init_duplication();
             Ok(renderer)
@@ -269,11 +300,11 @@ impl GpuRenderer {
             let mut rtv = None;
             self.device.CreateRenderTargetView(&backbuf, None, Some(&mut rtv))?;
 
-            // Same-HWND DirectComposition behind GPUI's topmost=true target (exact Rustyfiles composition model)
             let target = self
                 .dcomp
-                .CreateTargetForHwnd(HWND(hwnd as *mut _), false)
-                .context("CreateTargetForHwnd(topmost=false) failed")?;
+                .CreateTargetForHwnd(HWND(hwnd as *mut _), true)
+                .or_else(|_| self.dcomp.CreateTargetForHwnd(HWND(hwnd as *mut _), false))
+                .context("CreateTargetForHwnd failed")?;
             let visual = self.dcomp.CreateVisual()?;
             visual.SetContent(&swapchain)?;
             target.SetRoot(&visual)?;
@@ -291,6 +322,9 @@ impl GpuRenderer {
                 region_rtvs: Vec::new(),
                 region_srvs: Vec::new(),
                 region_size: (0, 0),
+                last_desktop_gen: u64::MAX,
+                last_crop_key: None,
+                luma_staging: None,
                 luma: 0.25,
                 last_luma_read: std::time::Instant::now() - std::time::Duration::from_secs(1),
             })
@@ -408,12 +442,25 @@ impl GpuRenderer {
         Ok(())
     }
 
+    /// Drops the active DXGI output duplication so the next capture starts on a clean frame
+    /// (used after lifting and restoring `WDA_EXCLUDEFROMCAPTURE` during screen snips).
+    pub fn reset_duplication(&mut self) {
+        self.dupl = None;
+        self.desktop_gen = self.desktop_gen.wrapping_add(1);
+    }
+
     pub fn capture_desktop(&mut self) -> bool {
+        self.capture_desktop_status().0
+    }
+
+    /// Captures the latest desktop frame from DXGI Desktop Duplication.
+    /// Returns `(has_valid_frame, desktop_pixels_changed)`.
+    pub fn capture_desktop_status(&mut self) -> (bool, bool) {
         if self.dupl.is_none() && self.init_duplication().is_err() {
-            return false;
+            return (false, false);
         }
         let Some(dupl) = self.dupl.as_ref() else {
-            return false;
+            return (false, false);
         };
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -422,14 +469,20 @@ impl GpuRenderer {
             let hr = dupl.AcquireNextFrame(wait_ms, &mut info, &mut res);
             if let Err(e) = hr {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                    return self.desktop_srv.is_some();
+                    return (self.desktop_srv.is_some(), false);
                 }
                 if e.code() == DXGI_ERROR_ACCESS_LOST {
                     self.dupl = None;
                 }
-                return self.desktop_srv.is_some();
+                return (self.desktop_srv.is_some(), false);
             }
 
+            if info.LastPresentTime == 0 && self.desktop_srv.is_some() {
+                let _ = dupl.ReleaseFrame();
+                return (true, false);
+            }
+
+            let mut updated = false;
             if let Some(res) = res
                 && let Ok(src) = res.cast::<ID3D11Texture2D>()
             {
@@ -461,10 +514,12 @@ impl GpuRenderer {
                 }
                 if let Some(dst) = &self.desktop_copy {
                     self.ctx.CopyResource(dst, &src);
+                    self.desktop_gen = self.desktop_gen.wrapping_add(1);
+                    updated = true;
                 }
             }
             let _ = dupl.ReleaseFrame();
-            self.desktop_srv.is_some()
+            (self.desktop_srv.is_some(), updated)
         }
     }
 
@@ -483,6 +538,20 @@ impl GpuRenderer {
     }
 
     pub fn render(&mut self, surf: &mut WindowSurface, opts: &GlassOptions, look: &LookParams) -> Result<bool> {
+        self.render_with_ui(surf, opts, look, "Segoe UI Variable Text", false, |_| {})
+    }
+
+    /// Single-swapchain frame render: draws HyperGlass (`hyperglass.hlsl`) to the backbuffer,
+    /// then draws pure D3D11 + DirectWrite UI onto the exact same backbuffer, then executes ONE `Present`.
+    pub fn render_with_ui(
+        &mut self,
+        surf: &mut WindowSurface,
+        opts: &GlassOptions,
+        look: &LookParams,
+        font: &str,
+        vsync: bool,
+        draw_ui: impl FnOnce(&mut Canvas<'_>),
+    ) -> Result<bool> {
         let mut rect = RECT::default();
         unsafe {
             let _ = GetWindowRect(HWND(surf.hwnd as *mut _), &mut rect);
@@ -492,10 +561,6 @@ impl GpuRenderer {
         self.ensure_surface_size(surf, win_w, win_h)?;
         self.ensure_region_pyramid(surf, win_w, win_h)?;
 
-        let Some(desk_srv) = self.desktop_srv.clone() else {
-            return Ok(false);
-        };
-
         let scale = opts.scale.max(0.5);
         let [sx, sy, sw, sh] = opts.shape;
         let half_w_css = (sw * 0.5) / scale;
@@ -503,12 +568,13 @@ impl GpuRenderer {
         let sub_x = (sx + sw * 0.5) - (win_w as f32 * 0.5);
         let sub_y = (sy + sh * 0.5) - (win_h as f32 * 0.5);
 
-        // Exact neutral Rustyfiles HyperGlass optics (pure neutral black/white tint, never blue)
         let frost_sigma = look.frost.clamp(0.0, 1.0) * 20.0;
         let depth = 0.25 + look.refraction.clamp(0.0, 1.0) * 1.15;
         let saturation = 1.0 + look.saturation.clamp(0.0, 1.0) * 1.25;
-        let (tint_rgb, tint_alpha, lum) = if opts.dark {
-            ([0.0, 0.0, 0.0], 0.05 + look.tint.clamp(0.0, 1.0) * 0.15, 1.0 - look.tint.clamp(0.0, 1.0) * 0.40)
+        let (tint_rgb, tint_alpha, lum) = if let Some(custom) = opts.bg_color {
+            (custom, 0.22 + look.tint.clamp(0.0, 1.0) * 0.62, 1.0 - look.tint.clamp(0.0, 1.0) * 0.15)
+        } else if opts.dark {
+            ([0.0, 0.0, 0.0], 0.08 + look.tint.clamp(0.0, 1.0) * 0.24, 1.0 - look.tint.clamp(0.0, 1.0) * 0.36)
         } else {
             ([1.0, 1.0, 1.0], 0.35 + look.tint.clamp(0.0, 1.0) * 0.55, 1.0)
         };
@@ -529,7 +595,7 @@ impl GpuRenderer {
             u_shape: [half_w_css, half_h_css, opts.radius_css, scale],
             u_optics: [depth, 0.26, 20.0, 1.03],
             u_frost: [0.18 * look.refraction, frost_sigma, saturation, lum],
-            u_rim: [1.0, if opts.dark { 0.22 } else { 0.38 }, 1.2, if opts.dark { 0.10 } else { 0.05 }],
+            u_rim: [1.0, if opts.dark { 0.24 } else { 0.38 }, 1.2, if opts.dark { 0.10 } else { 0.05 }],
             u_shadow: [
                 -135.0,
                 opts.shadow.map_or(0.0, |s| s.opacity),
@@ -551,136 +617,135 @@ impl GpuRenderer {
         };
 
         unsafe {
-            self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.ctx.VSSetShader(&self.vs, None);
-            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            let clear = [0.0f32, 0.0, 0.0, 0.0];
+            self.ctx.ClearRenderTargetView(&surf.rtv, &clear);
 
-            // Pass 1: Crop desktop region into mip 0
-            self.write_cb(&cb);
-            let vp0 = D3D11_VIEWPORT {
-                Width: surf.region_size.0 as f32,
-                Height: surf.region_size.1 as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            };
-            self.ctx.RSSetViewports(Some(&[vp0]));
-            self.ctx.OMSetRenderTargets(Some(&[Some(surf.region_rtvs[0].clone())]), None);
-            self.ctx.PSSetShader(&self.ps_crop, None);
-            self.ctx.PSSetShaderResources(0, Some(&[Some(desk_srv)]));
-            self.ctx.Draw(3, 0);
+            let desk_srv = self.desktop_srv.clone().unwrap_or_else(|| self.fallback_srv.clone());
+            {
+                self.ctx.IASetInputLayout(None);
+                self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+                self.ctx.RSSetState(None);
+                self.ctx.VSSetShader(&self.vs, None);
+                self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
 
-            // Pass 2: Build Jimenez downsample mip chain for frost
-            self.ctx.PSSetShader(&self.ps_down, None);
-            let mut mw = surf.region_size.0;
-            let mut mh = surf.region_size.1;
-            for mip in 1..MIP_LEVELS as usize {
-                let prev_w = mw.max(1);
-                let prev_h = mh.max(1);
-                mw = (mw / 2).max(1);
-                mh = (mh / 2).max(1);
-                cb.u_pass = [1.0 / prev_w as f32, 1.0 / prev_h as f32, mw as f32, mh as f32];
+                // Pass 1 & 2: Crop desktop region + Jimenez 13-tap mip chain (only when desktop or window rect changed)
+                let crop_key = (rect.left, rect.top, win_w, win_h);
+                let need_pyramid = surf.last_desktop_gen != self.desktop_gen || surf.last_crop_key != Some(crop_key);
+                if need_pyramid {
+                    self.write_cb(&cb);
+                    let vp0 = D3D11_VIEWPORT {
+                        Width: surf.region_size.0 as f32,
+                        Height: surf.region_size.1 as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    };
+                    self.ctx.RSSetViewports(Some(&[vp0]));
+                    self.ctx.OMSetRenderTargets(Some(&[Some(surf.region_rtvs[0].clone())]), None);
+                    self.ctx.PSSetShader(&self.ps_crop, None);
+                    self.ctx.PSSetShaderResources(0, Some(&[Some(desk_srv)]));
+                    self.ctx.Draw(3, 0);
+
+                    self.ctx.PSSetShader(&self.ps_down, None);
+                    let mut mw = surf.region_size.0;
+                    let mut mh = surf.region_size.1;
+                    for mip in 1..MIP_LEVELS as usize {
+                        let prev_w = mw.max(1);
+                        let prev_h = mh.max(1);
+                        mw = (mw / 2).max(1);
+                        mh = (mh / 2).max(1);
+                        cb.u_pass = [1.0 / prev_w as f32, 1.0 / prev_h as f32, mw as f32, mh as f32];
+                        self.write_cb(&cb);
+                        let vp = D3D11_VIEWPORT {
+                            Width: mw as f32,
+                            Height: mh as f32,
+                            MaxDepth: 1.0,
+                            ..Default::default()
+                        };
+                        self.ctx.RSSetViewports(Some(&[vp]));
+                        self.ctx.OMSetRenderTargets(Some(&[Some(surf.region_rtvs[mip].clone())]), None);
+                        self.ctx.PSSetShaderResources(0, Some(&[Some(surf.region_srvs[mip - 1].clone())]));
+                        self.ctx.Draw(3, 0);
+                    }
+                    surf.last_desktop_gen = self.desktop_gen;
+                    surf.last_crop_key = Some(crop_key);
+
+                    // Update sampled backdrop luminance every 500ms from lowest mip
+                    if surf.last_luma_read.elapsed() >= std::time::Duration::from_millis(500)
+                        && let Some(ref reg_tex) = surf.region_tex
+                    {
+                        if surf.luma_staging.is_none() {
+                            let sdesc = D3D11_TEXTURE2D_DESC {
+                                Width: 1,
+                                Height: 1,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Usage: D3D11_USAGE_STAGING,
+                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                ..Default::default()
+                            };
+                            let mut stex = None;
+                            if self.device.CreateTexture2D(&sdesc, None, Some(&mut stex)).is_ok() {
+                                surf.luma_staging = stex;
+                            }
+                        }
+                        if let Some(ref stex) = surf.luma_staging {
+                            let src_box = D3D11_BOX { left: 0, top: 0, front: 0, right: 1, bottom: 1, back: 1 };
+                            self.ctx.CopySubresourceRegion(stex, 0, 0, 0, 0, reg_tex, MIP_LEVELS - 1, Some(&src_box));
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            if self.ctx.Map(stex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_ok() {
+                                let px = *(mapped.pData as *const [u8; 4]);
+                                self.ctx.Unmap(stex, 0);
+                                let b = px[0] as f32 / 255.0;
+                                let g = px[1] as f32 / 255.0;
+                                let r = px[2] as f32 / 255.0;
+                                surf.luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+                                surf.last_luma_read = std::time::Instant::now();
+                            }
+                        }
+                    }
+                }
+
+                // Pass 3: HyperGlass composite onto DirectComposition swapchain
+                cb.u_pass = [opts.beam_phase, opts.beam_strength.clamp(0.0, 1.0), 0.0, 0.0];
                 self.write_cb(&cb);
-                let vp = D3D11_VIEWPORT {
-                    Width: mw as f32,
-                    Height: mh as f32,
+                let vp_win = D3D11_VIEWPORT {
+                    Width: win_w as f32,
+                    Height: win_h as f32,
                     MaxDepth: 1.0,
                     ..Default::default()
                 };
-                self.ctx.RSSetViewports(Some(&[vp]));
-                self.ctx.OMSetRenderTargets(Some(&[Some(surf.region_rtvs[mip].clone())]), None);
-                self.ctx.PSSetShaderResources(0, Some(&[Some(surf.region_srvs[mip - 1].clone())]));
+                self.ctx.RSSetViewports(Some(&[vp_win]));
+                self.ctx.OMSetRenderTargets(Some(&[Some(surf.rtv.clone())]), None);
+                self.ctx.PSSetShader(&self.ps_glass, None);
+                self.ctx.PSSetShaderResources(0, Some(std::slice::from_ref(&surf.region_srv)));
                 self.ctx.Draw(3, 0);
+                self.ctx.PSSetShaderResources(0, Some(&[None]));
             }
 
-            // Sample coarsest mip at most 4x/sec (never stall the GPU pipeline every animation frame)
-            if surf.last_luma_read.elapsed() >= std::time::Duration::from_millis(250) {
-                surf.last_luma_read = std::time::Instant::now();
-                self.sample_luma(surf);
+            // Pass 4: Pure D3D11 + DirectWrite UI onto the EXACT SAME backbuffer
+            {
+                let bg_srv = surf
+                    .region_srv
+                    .clone()
+                    .unwrap_or_else(|| self.fallback_srv.clone());
+                let bg_sz = if surf.region_size.0 > 0 && surf.region_size.1 > 0 {
+                    surf.region_size
+                } else {
+                    (win_w, win_h)
+                };
+                let mut canvas = Canvas::new(&mut self.ui, win_w, win_h, scale, font, bg_srv, bg_sz);
+                draw_ui(&mut canvas);
+                canvas.finish();
             }
+            self.ctx.OMSetRenderTargets(None, None);
 
-            // Pass 3: HyperGlass composite onto DirectComposition swapchain
-            let clear = [0.0f32, 0.0, 0.0, 0.0];
-            self.ctx.ClearRenderTargetView(&surf.rtv, &clear);
-            let vp_win = D3D11_VIEWPORT {
-                Width: win_w as f32,
-                Height: win_h as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            };
-            self.ctx.RSSetViewports(Some(&[vp_win]));
-            self.ctx.OMSetRenderTargets(Some(&[Some(surf.rtv.clone())]), None);
-            self.ctx.PSSetShader(&self.ps_glass, None);
-            self.ctx.PSSetShaderResources(0, Some(&[surf.region_srv.clone()]));
-            self.ctx.Draw(3, 0);
-
-            // Unbind SRVs to avoid D3D11 hazard warnings next frame
-            self.ctx.PSSetShaderResources(0, Some(&[None]));
-            // Present(0) avoids double-waiting on top of the engine tick so spring animations stay silky smooth
-            let _ = surf.swapchain.Present(0, Default::default());
+            let sync = if vsync { 1 } else { 0 };
+            let _ = surf.swapchain.Present(sync, Default::default());
         }
         Ok(true)
-    }
-
-    fn sample_luma(&mut self, surf: &mut WindowSurface) {
-        let Some(ref tex) = surf.region_tex else {
-            return;
-        };
-        let last_mip = MIP_LEVELS - 1;
-        let mw = (surf.region_size.0 >> last_mip).max(1);
-        let mh = (surf.region_size.1 >> last_mip).max(1);
-        unsafe {
-            let need_new = self
-                .luma_staging
-                .as_ref()
-                .map(|s| {
-                    let mut d = D3D11_TEXTURE2D_DESC::default();
-                    s.GetDesc(&mut d);
-                    d.Width != mw || d.Height != mh
-                })
-                .unwrap_or(true);
-            if need_new {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: mw,
-                    Height: mh,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_STAGING,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    ..Default::default()
-                };
-                let mut stg = None;
-                if self.device.CreateTexture2D(&desc, None, Some(&mut stg)).is_ok() {
-                    self.luma_staging = stg;
-                }
-            }
-            let Some(ref stg) = self.luma_staging else {
-                return;
-            };
-            self.ctx
-                .CopySubresourceRegion(stg, 0, 0, 0, 0, tex, last_mip, None);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if self.ctx.Map(stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_ok() {
-                let mut sum = 0.0f64;
-                let mut count = 0u64;
-                for y in 0..mh {
-                    let row = (mapped.pData as *const u8).add((y * mapped.RowPitch) as usize);
-                    for x in 0..mw {
-                        let px = row.add((x * 4) as usize);
-                        let b = *px as f64 / 255.0;
-                        let g = *px.add(1) as f64 / 255.0;
-                        let r = *px.add(2) as f64 / 255.0;
-                        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        count += 1;
-                    }
-                }
-                self.ctx.Unmap(stg, 0);
-                if count > 0 {
-                    surf.luma = (sum / count as f64) as f32;
-                }
-            }
-        }
     }
 }

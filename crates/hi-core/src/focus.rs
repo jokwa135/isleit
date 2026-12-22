@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{AmbientNoise, Settings};
@@ -66,6 +66,27 @@ impl FocusEngine {
         }
     }
 
+    pub fn set_noise(&mut self, noise: AmbientNoise) {
+        self.noise = noise;
+        self.zen_active = noise != AmbientNoise::Off;
+    }
+
+    pub fn toggle_dim(&mut self) {
+        self.dim_screen = !self.dim_screen;
+    }
+
+    pub fn effective_noise(&self) -> AmbientNoise {
+        if self.running || self.zen_active {
+            self.noise
+        } else {
+            AmbientNoise::Off
+        }
+    }
+
+    pub fn effective_dim(&self) -> bool {
+        self.dim_screen && self.running
+    }
+
     pub fn toggle_start_pause(&mut self) {
         if self.phase == FocusPhase::Idle {
             self.phase = FocusPhase::Work;
@@ -73,14 +94,17 @@ impl FocusEngine {
             self.total_secs = self.work_secs;
             self.started_at = Some(Utc::now());
             self.running = true;
+            self.zen_active = true;
         } else {
             self.running = !self.running;
+            self.zen_active = self.running;
         }
     }
 
     pub fn reset(&mut self) {
         self.phase = FocusPhase::Idle;
         self.running = false;
+        self.zen_active = false;
         self.remaining_secs = self.work_secs;
         self.total_secs = self.work_secs;
         self.session_index = 1;
@@ -162,10 +186,14 @@ impl FocusEngine {
     }
 
     pub fn completed_today(&self) -> usize {
-        let today = Utc::now().date_naive();
+        let today = Local::now().date_naive();
         self.journal
             .iter()
-            .filter(|e| e.completed && e.phase == FocusPhase::Work && e.started_at.date_naive() == today)
+            .filter(|e| {
+                e.completed
+                    && e.phase == FocusPhase::Work
+                    && e.started_at.with_timezone(&Local).date_naive() == today
+            })
             .count()
     }
 }
@@ -193,10 +221,12 @@ mod tests {
     fn pomodoro_cycles_through_work_and_breaks() {
         let tmp = std::env::temp_dir().join(format!("hi-focus-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let mut s = Settings::default();
-        s.focus_work_mins = 1;
-        s.focus_short_break_mins = 1;
-        s.focus_cycles = 2;
+        let s = Settings {
+            focus_work_mins: 1,
+            focus_short_break_mins: 1,
+            focus_cycles: 2,
+            ..Default::default()
+        };
         let mut engine = FocusEngine::from_settings(&s, &tmp);
         engine.work_secs = 2;
         engine.short_break_secs = 2;
