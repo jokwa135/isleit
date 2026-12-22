@@ -1,5 +1,7 @@
 # HyperIsle
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/jokwa135)
+
 **HyperIsle** is a clean-room Rust + GPUI + HyperGlass Dynamic Island companion for Windows and an official-style add-on for **Rustyfiles**.
 
 ## Highlights
@@ -40,3 +42,7 @@ cargo build --release -p hyperisle
 ## License
 
 MIT
+
+## Support
+
+HyperIsle is free and open-source. If it helped you out, you can support development on [Buy Me a Coffee](https://buymeacoffee.com/jokwa135).
