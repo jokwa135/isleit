@@ -1,19 +1,31 @@
-<div align="center">
-  <img src="assets/isleit-256.png" width="96" height="96" alt="ISLEit logo" />
-  <h1>ISLEit</h1>
-  <p><strong>Lightweight, single-swapchain native Rust Dynamic Live Dashboard &amp; HyperGlass island for Windows</strong></p>
-  <p>
-    <a href="https://github.com/jokwa135/isleit/releases/latest"><img src="https://img.shields.io/github/v/release/jokwa135/isleit?style=flat-square&color=E86C7A" alt="Latest Release" /></a>
-    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
-    <img src="https://img.shields.io/badge/built%20with-Rust-CE422B?style=flat-square&logo=rust" alt="Built with Rust" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4ADE80?style=flat-square" alt="MIT License" /></a>
-    <a href="https://buymeacoffee.com/jokwa135"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" /></a>
-  </p>
-</div>
+<p align="center">
+  <img src="assets/isleit-256.png" alt="ISLEit Icon" width="112" />
+</p>
 
-**ISLEit** is a native Rust Dynamic Live Dashboard and HyperGlass island companion for Windows (and Rustyfiles add-on), with cross-platform `hi-core` and CI packaging for Windows, macOS, and Linux.
+<h1 align="center">ISLEit</h1>
 
-## Screenshots
+<p align="center">
+  <strong>Lightweight, single-swapchain native Rust Dynamic Live Dashboard &amp; HyperGlass island for Windows</strong>
+</p>
+
+<p align="center">
+  <a href="https://www.jsxcreatives.com"><img src="assets/jsx-creatives-logo.png" alt="JSX Creatives" height="36" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/jokwa135/isleit/releases/latest"><img src="https://img.shields.io/github/v/release/jokwa135/isleit?style=flat-square&color=111111" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
+  <a href="https://buymeacoffee.com/jokwa135"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" alt="ISLEit Live Dashboard" width="466" />
+</p>
+
+**ISLEit** is a lightweight, single-swapchain native Rust Dynamic Live Dashboard and HyperGlass island companion for Windows (and Rustyfiles add-on), with cross-platform `hi-core` and CI packaging for Windows, macOS, and Linux.
+
+## More Views
 
 <p align="center">
   <img src="docs/screenshots/compact.png" alt="ISLEit Compact Pill" /><br />
@@ -23,35 +35,30 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/dashboard.png" alt="ISLEit Live Dashboard (Dark)" /><br />
-      <sub>Live Dashboard (Dark)</sub>
-    </td>
-    <td align="center" width="50%">
       <img src="docs/screenshots/dashboard-light.png" alt="ISLEit Live Dashboard (Light)" /><br />
-      <sub>Live Dashboard (Light)</sub>
+      <sub>Live Dashboard (Light Mode)</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/battery.png" alt="ISLEit Battery Tab with BatTray sparkline" /><br />
       <sub>Battery &amp; Peripherals (BatTray)</sub>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/focus.png" alt="ISLEit Focus Pomodoro and Zen Noise" /><br />
       <sub>Focus Timer &amp; WASAPI Zen Noise</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/settings.png" alt="ISLEit HyperGlass Settings" /><br />
+      <img src="docs/screenshots/settings.png" alt="ISLEit HyperGlass Style Settings" /><br />
       <sub>HyperGlass Style Settings</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/about.png" alt="ISLEit About Page" /><br />
-      <sub>About</sub>
     </td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/screenshots/about.png" alt="ISLEit About Page" width="460" /><br />
+  <sub>About</sub>
+</p>
 
 ## Highlights
 
@@ -81,4 +88,4 @@ MIT
 
 ## Support
 
-ISLEit is free and open-source. If it helped you out, you can support development on [Buy Me a Coffee](https://buymeacoffee.com/jokwa135).
+ISLEit is free and open-source, built by [JSX Creatives](https://www.jsxcreatives.com). If it helped you out, you can support development on [Buy Me a Coffee](https://buymeacoffee.com/jokwa135).
