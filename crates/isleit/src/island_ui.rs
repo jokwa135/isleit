@@ -12,7 +12,7 @@ use chrono::{Local, Timelike, Utc};
 use hi_core::focus::FocusPhase;
 use hi_core::physics::{IslandPose, Spring};
 use hi_core::settings::{AmbientNoise, IslandShape, NavStyle};
-use hi_glass::canvas::{Canvas, Color, FontWeight, TextAlign};
+use hi_glass::canvas::{Canvas, Color, FontWeight, GlassKind, TextAlign};
 
 use crate::components::{
     BarTone, PillStyle, draw_circle_danger_btn, draw_circle_glass_btn, draw_divider,
@@ -47,6 +47,8 @@ const MAX_VIS_TABS: usize = 5;
 #[derive(Clone, Debug)]
 pub enum IslandAction {
     ExpandOrCollapse,
+    ToastClicked,
+    OpenTab(WidgetTab),
     SelectTab(WidgetTab),
     TabScrollPrev,
     TabScrollNext,
@@ -265,12 +267,13 @@ impl IslandUi {
 
     pub fn compact_width(&self, rt: &IslandRuntime) -> f32 {
         if rt.active_toast.is_some() {
-            return 292.0;
+            return 360.0;
         }
         let has_media = rt.media.active && rt.media.playing;
         let has_focus = rt.focus.running;
         let has_plugin = !rt.live_cards.is_empty();
         let has_privacy = rt.privacy.mic_in_use || rt.privacy.cam_in_use;
+        let has_unread = rt.inbox.unread_count() > 0;
         let mut w: f32 = match rt.settings.shape {
             IslandShape::Minimal => 222.0,
             IslandShape::Dock => 238.0,
@@ -288,10 +291,13 @@ impl IslandUi {
         if has_privacy {
             w += 14.0;
         }
+        if has_unread {
+            w += 44.0;
+        }
         if rt.settings.clock_12h {
             w += 20.0;
         }
-        w.clamp(204.0, 368.0)
+        w.clamp(204.0, 392.0)
     }
 
     pub fn expanded_size(&self, rt: &IslandRuntime) -> (f32, f32) {
@@ -368,6 +374,7 @@ impl IslandUi {
             && Instant::now() >= *expires
         {
             rt.active_toast = None;
+            rt.active_toast_tab = None;
             dirty = true;
         }
         if let Some((_, expires)) = &self.feedback_pill
@@ -582,7 +589,7 @@ impl IslandUi {
         let small = pal.small_text.with_alpha(pal.small_text.a * alpha);
         let accent = pal.accent.with_alpha(alpha);
 
-        // Ephemeral Dynamic Island Toast banner with animated countdown underline
+        // Ephemeral Dynamic Island Toast banner with animated countdown underline (clickable)
         if let Some((toast, expires)) = &rt.active_toast {
             let dot_col = toast
                 .accent
@@ -590,38 +597,54 @@ impl IslandUi {
                 .map(|h| Color::from_hex(h, alpha))
                 .unwrap_or(accent);
             let pulse = 0.72 + 0.28 * (self.clock_phase * 1.6).sin().abs();
-            draw_status_led(c, px + 18.0, cy, 4.2 * pulse, dot_col);
+            if rt.active_toast_tab == Some(WidgetTab::Inbox) {
+                icons::draw(c, icons::BELL, px + 13.0, cy - 6.0, 12.0, dot_col);
+            } else {
+                draw_status_led(c, px + 18.0, cy, 4.2 * pulse, dot_col);
+            }
+            let has_val = !toast.value.trim().is_empty();
+            let title_w = if has_val { pw * 0.40 } else { pw - 44.0 };
             c.draw_glow_text_font(
                 &pal.display_font,
                 &toast.title,
-                px + 28.0,
+                px + 30.0,
                 py,
-                pw * 0.50,
+                title_w,
                 ph,
-                12.0,
+                11.8,
                 FontWeight::SemiBold,
                 big,
                 glow,
                 TextAlign::Left,
             );
-            c.draw_text_font(
-                &pal.ui_font,
-                &toast.value,
-                px + pw * 0.54,
-                py,
-                pw * 0.40,
-                ph,
-                11.5,
-                FontWeight::Medium,
-                small,
-                TextAlign::Right,
-            );
+            if has_val {
+                c.draw_text_font(
+                    &pal.ui_font,
+                    &toast.value,
+                    px + 34.0 + title_w,
+                    py,
+                    pw - 48.0 - title_w,
+                    ph,
+                    11.0,
+                    FontWeight::Medium,
+                    small,
+                    TextAlign::Right,
+                );
+            }
             let rem = expires
                 .saturating_duration_since(Instant::now())
                 .as_secs_f32()
                 / (toast.duration_ms.max(1) as f32 / 1000.0);
             let prog = rem.clamp(0.0, 1.0);
             draw_progress_bar(c, px + 20.0, py + ph - 5.0, pw - 40.0, 2.5, prog, BarTone::Accent, pal, alpha);
+            self.hits.push(HitTarget {
+                x: px,
+                y: py,
+                w: pw,
+                h: ph,
+                action: IslandAction::ToastClicked,
+                slider: None,
+            });
             return;
         }
 
@@ -689,8 +712,10 @@ impl IslandUi {
 
         // Right flank: Live Media spectrum OR Focus ring+time OR Live Plugin badge OR live CPU activity pulse
         let right_x = px + pw - 14.0;
+        let mut right_used_w = 0.0f32;
         if rt.media.active && rt.media.playing {
             draw_spectrum_bars(c, right_x - 24.0, cy, 24.0, 13.0, &self.spectrum[..5], accent);
+            right_used_w = 30.0;
         } else if rt.focus.running {
             let prog = rt.focus.progress();
             draw_focus_ring_mini(c, right_x - 7.0, cy, 6.0, pal, alpha);
@@ -712,6 +737,7 @@ impl IslandUi {
                 1.0,
                 TextAlign::Right,
             );
+            right_used_w = 58.0;
         } else if let Some(card) = rt.live_cards.first() {
             let ac = card
                 .accent
@@ -732,13 +758,18 @@ impl IslandUi {
                     small,
                     TextAlign::Right,
                 );
+                right_used_w = 48.0;
+            } else {
+                right_used_w = 14.0;
             }
         } else if rt.audio.master_peak > 0.02 {
             draw_spectrum_bars(c, right_x - 22.0, cy, 22.0, 12.0, &self.spectrum[..4], accent);
-        } else {
-            // Subtle live CPU micro-bar
+            right_used_w = 28.0;
+        } else if rt.inbox.unread_count() == 0 {
+            // Subtle live CPU micro-bar when idle
             let cpu = self.cpu_smooth.value.clamp(0.05, 1.0);
             draw_progress_bar(c, right_x - 22.0, cy - 2.5, 18.0, 5.0, cpu, BarTone::Accent, pal, alpha);
+            right_used_w = 26.0;
         }
 
         self.hits.push(HitTarget {
@@ -749,6 +780,52 @@ impl IslandUi {
             action: IslandAction::ExpandOrCollapse,
             slider: None,
         });
+
+        // Unread notification bell badge (click to open Inbox directly)
+        let unread = rt.inbox.unread_count();
+        if unread > 0 {
+            let badge_txt = if unread > 99 { "99+".to_string() } else { unread.to_string() };
+            let bw = if unread >= 10 { 36.0 } else { 30.0 };
+            let bh = 18.0;
+            let bx = right_x - right_used_w - bw;
+            let by = cy - bh * 0.5;
+            let bhov = self.is_hovered(bx, by, bw, bh);
+            let tint_a = if bhov { 0.72 } else { 0.52 };
+            c.draw_liquid_glass_box(
+                bx,
+                by,
+                bw,
+                bh,
+                bh * 0.5,
+                pal.accent,
+                GlassKind::Jewel,
+                if bhov { 0.75 } else { 0.45 },
+                pal.is_dark,
+                tint_a * alpha,
+            );
+            let badge_fg = Color::rgba(1.0, 0.99, 0.98, alpha);
+            icons::draw(c, icons::BELL, bx + 4.5, by + 3.5, 10.5, badge_fg);
+            c.draw_text_font(
+                &pal.display_font,
+                &badge_txt,
+                bx + 15.0,
+                by,
+                bw - 18.0,
+                bh,
+                9.5,
+                FontWeight::Bold,
+                badge_fg,
+                TextAlign::Center,
+            );
+            self.hits.push(HitTarget {
+                x: bx - 2.0,
+                y: py,
+                w: bw + 4.0,
+                h: ph,
+                action: IslandAction::OpenTab(WidgetTab::Inbox),
+                slider: None,
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -878,12 +955,17 @@ impl IslandUi {
                 self.dot_marker_y.set_target(target_y);
             }
 
+            let unread_inbox = rt.inbox.unread_count() > 0;
             for (i, &tab) in tabs.iter().enumerate() {
                 let dy = stack_top + i as f32 * step_y + 4.5;
                 let hit_y = dy - step_y * 0.5;
                 let hov = self.is_hovered(rail_x, hit_y, rail_w, step_y);
                 let dot_a = if hov { alpha } else { alpha * 0.72 };
-                draw_nav_dot(c, dot_cx - 2.5, dy, 5.0, pal, dot_a);
+                if tab == WidgetTab::Inbox && unread_inbox && tab != rt.active_tab {
+                    draw_status_led(c, dot_cx, dy + 2.5, 2.8, pal.accent.with_alpha(alpha));
+                } else {
+                    draw_nav_dot(c, dot_cx - 2.5, dy, 5.0, pal, dot_a);
+                }
                 self.hits.push(HitTarget {
                     x: rail_x,
                     y: hit_y,
@@ -990,6 +1072,9 @@ impl IslandUi {
                 pal.small_text.with_alpha(pal.small_text.a * alpha * 0.82)
             };
             icons::draw(c, tab_icon(tab), tx + (tab_w - 2.0 - 12.5) * 0.5, nav_y + 5.5, 12.5, ic_col);
+            if tab == WidgetTab::Inbox && rt.inbox.unread_count() > 0 {
+                draw_status_led(c, tx + (tab_w - 2.0) * 0.5 + 8.0, nav_y + 7.5, 2.3, pal.accent.with_alpha(alpha));
+            }
             c.draw_text_font(
                 &pal.ui_font,
                 tab.label(),
@@ -1807,8 +1892,14 @@ impl IslandUi {
             }
             let title_clean = n.title.replace(['\r', '\n'], " ");
             let body_clean = n.body.replace(['\r', '\n'], " ");
+            let age = fmt_rel_age(n.received_at);
+            let meta = if n.app_name.is_empty() {
+                age
+            } else {
+                format!("{} · {age}", n.app_name)
+            };
             c.draw_text_font(&pal.ui_font, &title_clean, x + 14.0, ry, row_w * 0.52, 16.0, 12.0, FontWeight::SemiBold, big, TextAlign::Left);
-            c.draw_text_font(&pal.ui_font, &n.app_name, x + row_w * 0.55, ry, row_w - row_w * 0.55 - 26.0, 16.0, 10.5, FontWeight::Medium, small, TextAlign::Right);
+            c.draw_text_font(&pal.ui_font, &meta, x + row_w * 0.55, ry, row_w - row_w * 0.55 - 26.0, 16.0, 10.2, FontWeight::Medium, small, TextAlign::Right);
             c.draw_text_font(&pal.ui_font, &body_clean, x + 14.0, ry + 14.0, row_w - 40.0, 14.0, 10.5, FontWeight::Normal, small, TextAlign::Left);
             self.hits.push(HitTarget {
                 x,
@@ -2105,9 +2196,9 @@ impl IslandUi {
         let hov = self.is_hovered(x, y - 2.0, w, h + 4.0);
         draw_glass_slider(c, x, y, w, val, peak, hov, pal, a);
         self.hits.push(HitTarget {
-            x: x + 7.0,
+            x,
             y: y - 2.0,
-            w: (w - 14.0).max(8.0),
+            w: w.max(8.0),
             h: h + 4.0,
             action,
             slider: Some(kind),
@@ -2214,6 +2305,19 @@ fn fmt_secs(secs: u32) -> String {
     let m = secs / 60;
     let s = secs % 60;
     format!("{m:02}:{s:02}")
+}
+
+fn fmt_rel_age(ts: chrono::DateTime<Utc>) -> String {
+    let secs = (Utc::now() - ts).num_seconds().max(0);
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
 }
 
 #[cfg(test)]

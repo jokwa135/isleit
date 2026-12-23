@@ -746,9 +746,9 @@ impl SettingsUi {
         draw_glass_slider(c, sx, y + 5.0, sw, val, 0.0, hov, pal, 1.0);
         c.draw_text_font(&pal.display_font, val_txt, x + w - 44.0, y + 2.0, 44.0, 22.0, 12.0, FontWeight::SemiBold, pal.big_text, TextAlign::Right);
         self.hits.push(SettingsHit {
-            x: sx + 7.0,
+            x: sx,
             y,
-            w: (sw - 14.0).max(8.0),
+            w: sw.max(8.0),
             h: 26.0,
             action: SettingsAction::Slider(slider),
         });

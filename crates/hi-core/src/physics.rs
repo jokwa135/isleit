@@ -118,28 +118,28 @@ impl IslandMotion {
             IslandPose::Compact => {
                 match shape {
                     IslandShape::Notch => {
-                        self.width.set_target(compact_width.clamp(184.0, 330.0));
+                        self.width.set_target(compact_width.clamp(184.0, 380.0));
                         self.height.set_target(34.0);
                         self.top_gap.set_target(0.0);
                         self.notch_factor.set_target(1.0);
                         self.corner_radius.set_target(16.0);
                     }
                     IslandShape::Floating => {
-                        self.width.set_target(compact_width.clamp(184.0, 330.0));
+                        self.width.set_target(compact_width.clamp(184.0, 380.0));
                         self.height.set_target(34.0);
                         self.top_gap.set_target(8.0);
                         self.notch_factor.set_target(0.0);
                         self.corner_radius.set_target(17.0);
                     }
                     IslandShape::Minimal => {
-                        self.width.set_target((compact_width + 24.0).clamp(210.0, 360.0));
+                        self.width.set_target((compact_width + 24.0).clamp(210.0, 396.0));
                         self.height.set_target(26.0);
                         self.top_gap.set_target(0.0);
                         self.notch_factor.set_target(1.0);
                         self.corner_radius.set_target(11.0);
                     }
                     IslandShape::Dock => {
-                        self.width.set_target((compact_width + 32.0).clamp(220.0, 360.0));
+                        self.width.set_target((compact_width + 32.0).clamp(220.0, 396.0));
                         self.height.set_target(38.0);
                         self.top_gap.set_target(8.0);
                         self.notch_factor.set_target(0.0);

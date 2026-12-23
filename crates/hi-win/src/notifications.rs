@@ -17,8 +17,14 @@ use windows::UI::Notifications::Management::{
 };
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
 
-/// Polls active Windows toast notifications (MSIX listener first, then unpackaged WPN DB).
+/// Polls active Windows toast notifications (MSIX/desktop WinRT listener first, then unpackaged WPN DB).
 pub fn poll_notifications() -> Vec<NotificationItem> {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
     let winrt = poll_winrt_notifications();
     if !winrt.is_empty() {
         return winrt;
@@ -183,7 +189,8 @@ fn extract_toasts(bytes: &[u8], seen: &mut HashSet<u64>, out: &mut Vec<Notificat
     }
 }
 
-static LAST_WPN_SIG: Mutex<Option<(u64, u64, u64, u64)>> = Mutex::new(None);
+type WpnSig = (u64, u64, u64, u64, u64);
+static LAST_WPN_SIG: Mutex<Option<WpnSig>> = Mutex::new(None);
 
 fn file_sig(path: &std::path::Path) -> (u64, u64) {
     let Ok(m) = std::fs::metadata(path) else {
@@ -199,6 +206,26 @@ fn file_sig(path: &std::path::Path) -> (u64, u64) {
     (len, secs)
 }
 
+fn wal_fingerprint(path: &std::path::Path) -> u64 {
+    let Ok(mut f) = OpenOptions::new().read(true).share_mode(7).open(path) else {
+        return 0;
+    };
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325 ^ (buf.len() as u64);
+    // Sample header + stride across WAL frames so in-place SQLite WAL overwrites always bust cache
+    let stride = (buf.len() / 256).max(1);
+    let mut i = 0usize;
+    while i < buf.len() {
+        h ^= buf[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += stride;
+    }
+    h
+}
+
 /// Reads live Windows toast payloads directly from `wpndatabase.db` and `wpndatabase.db-wal`.
 fn poll_wpn_database() -> Vec<NotificationItem> {
     let Some(base) = dirs::data_local_dir() else {
@@ -209,7 +236,8 @@ fn poll_wpn_database() -> Vec<NotificationItem> {
     let db_path = notif_dir.join("wpndatabase.db");
     let (wl, wt) = file_sig(&wal_path);
     let (dl, dt) = file_sig(&db_path);
-    let sig = (wl, wt, dl, dt);
+    let wal_hash = wal_fingerprint(&wal_path);
+    let sig = (wl, wt, dl, dt, wal_hash);
     {
         let mut guard = LAST_WPN_SIG.lock().unwrap_or_else(|p| p.into_inner());
         if *guard == Some(sig) {

@@ -109,3 +109,68 @@ pub fn write_clipboard_text(text: &str) -> bool {
         ok
     }
 }
+
+pub fn write_clipboard_files(paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    #[repr(C)]
+    struct DropFilesHeader {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in paths {
+        wide_list.extend(p.encode_utf16());
+        wide_list.push(0);
+    }
+    wide_list.push(0); // double-NUL terminator
+    let hdr_size = std::mem::size_of::<DropFilesHeader>();
+    let total_bytes = hdr_size + wide_list.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if !ptr.is_null() {
+                let hdr = DropFilesHeader {
+                    p_files: hdr_size as u32,
+                    pt_x: 0,
+                    pt_y: 0,
+                    f_nc: 0,
+                    f_wide: 1,
+                };
+                std::ptr::copy_nonoverlapping(
+                    &hdr as *const DropFilesHeader as *const u8,
+                    ptr,
+                    hdr_size,
+                );
+                std::ptr::copy_nonoverlapping(
+                    wide_list.as_ptr() as *const u8,
+                    ptr.add(hdr_size),
+                    wide_list.len() * std::mem::size_of::<u16>(),
+                );
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0))).is_ok() {
+                    true
+                } else {
+                    let _ = GlobalFree(Some(hmem));
+                    false
+                }
+            } else {
+                let _ = GlobalFree(Some(hmem));
+                false
+            }
+        } else {
+            false
+        };
+        let _ = CloseClipboard();
+        ok
+    }
+}

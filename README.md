@@ -62,7 +62,7 @@
 
 ## Highlights
 
-- **Unified Native GPU Engine (`hi-glass`)**: Single Direct3D 11 + DirectWrite + DirectComposition swapchain (`3.47 MiB` release binary, zero Direct2D, zero glass-vs-UI frame lag, VSync-locked spring motion, refractive Liquid Glass controls).
+- **Unified Native GPU Engine (`hi-glass`)**: Single Direct3D 11 + DirectWrite + DirectComposition swapchain (`3.50 MiB` release binary, zero Direct2D, zero glass-vs-UI frame lag, VSync-locked spring motion, refractive Liquid Glass controls).
 - **4 Island Shapes**: **Pill** (floating), **Notch** (bonded flush to top edge), **Slim** (thin top bar), and **Dock** (compact capsule), with **Dock** or **Dots** navigation.
 - **Full Visual Customization**: Opacity, Frost, Tint, Refraction, and Saturation sliders, per-mode Background, Big Text, Small Text, Rim Glow, and Text Glow colors (native OS color pickers), plus live Rustyfiles theme & font sync.
 - **Live Small-Screen Dashboard**: `Live`, `Media` (SMTC + live spectrum), `Battery` (BatTray peripherals + discharge sparklines), `Focus` (Pomodoro ring + WASAPI Zen noise + dim overlay), `Mixer` (Master + per-app WASAPI), `Shelf` (drag-and-drop + Quick Zip), `Clips`, `Notes`, `Inbox` (standalone OS notification capture), `Add-ons`, and `Clock` (12h/24h + customizable World Clocks).
@@ -73,7 +73,7 @@
 
 Grab the latest release from [GitHub Releases](https://github.com/jokwa135/isleit/releases):
 
-- **Windows (x64)**: Run `ISLEit-Setup-0.2.3-x64.exe` or download `isleit-0.2.3-win-x64.zip` (extract and run `isleit.exe`, or run `install.ps1` to install into `%LOCALAPPDATA%\Programs\ISLEit`, create a Start Menu shortcut, and sync the Rustyfiles add-on slot if present).
+- **Windows (x64)**: Run `ISLEit-Setup-0.2.4-x64.exe` or download `isleit-0.2.4-win-x64.zip` (extract and run `isleit.exe`, or run `install.ps1` to install into `%LOCALAPPDATA%\Programs\ISLEit`, create a Start Menu shortcut, and sync the Rustyfiles add-on slot if present).
 
 ## Building & Testing
 

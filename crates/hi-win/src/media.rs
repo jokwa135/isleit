@@ -26,6 +26,12 @@ pub enum MediaAction {
 }
 
 pub fn poll_media() -> MediaSnapshot {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return MediaSnapshot::default();
     };
@@ -78,40 +84,44 @@ pub fn poll_media() -> MediaSnapshot {
 }
 
 pub fn send_media_action(action: MediaAction) {
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_MULTITHREADED,
-        );
-    }
-    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
-        return;
-    };
-    let Ok(mgr) = op.join() else { return };
-    let Ok(session) = mgr.GetCurrentSession() else {
-        return;
-    };
-    match action {
-        MediaAction::PlayPause => {
-            if let Ok(a) = session.TryTogglePlayPauseAsync() {
-                let _ = a.join();
+    let _ = std::thread::Builder::new()
+        .name("hi-media-act".into())
+        .spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
             }
-        }
-        MediaAction::Next => {
-            if let Ok(a) = session.TrySkipNextAsync() {
-                let _ = a.join();
+            let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
+                return;
+            };
+            let Ok(mgr) = op.join() else { return };
+            let Ok(session) = mgr.GetCurrentSession() else {
+                return;
+            };
+            match action {
+                MediaAction::PlayPause => {
+                    if let Ok(a) = session.TryTogglePlayPauseAsync() {
+                        let _ = a.join();
+                    }
+                }
+                MediaAction::Next => {
+                    if let Ok(a) = session.TrySkipNextAsync() {
+                        let _ = a.join();
+                    }
+                }
+                MediaAction::Prev => {
+                    if let Ok(a) = session.TrySkipPreviousAsync() {
+                        let _ = a.join();
+                    }
+                }
+                MediaAction::Seek(secs) => {
+                    let ticks = (secs.max(0.0) * 10_000_000.0) as i64;
+                    if let Ok(a) = session.TryChangePlaybackPositionAsync(ticks) {
+                        let _ = a.join();
+                    }
+                }
             }
-        }
-        MediaAction::Prev => {
-            if let Ok(a) = session.TrySkipPreviousAsync() {
-                let _ = a.join();
-            }
-        }
-        MediaAction::Seek(secs) => {
-            let ticks = (secs.max(0.0) * 10_000_000.0) as i64;
-            if let Ok(a) = session.TryChangePlaybackPositionAsync(ticks) {
-                let _ = a.join();
-            }
-        }
-    }
+        });
 }

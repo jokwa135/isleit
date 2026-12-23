@@ -35,18 +35,19 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
     VK_BACK, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetWindowRect, HTCLIENT, HTTRANSPARENT,
-    IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetWindowLongW,
+    GetWindowRect, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
 };
 use windows_core::w;
 
@@ -56,6 +57,7 @@ use crate::settings_ui::{
 };
 use crate::state::{BgUpdate, IslandRuntime};
 
+const MA_ACTIVATE: isize = 1;
 const MA_NOACTIVATE: isize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
@@ -77,6 +79,7 @@ struct AppState {
     pending_hide_settings: bool,
     pending_focus_island: bool,
     last_click_through: Option<bool>,
+    last_activatable: bool,
     prev_lbutton_down: bool,
     external_drag: bool,
     quit: bool,
@@ -290,11 +293,9 @@ fn spawn_background_pollers(
                 let hwnd = island_hwnd.load(Ordering::Relaxed);
                 let _ = tx.send(BgUpdate::Pulse(hi_win::system::poll_system_pulse()));
                 let _ = tx.send(BgUpdate::Foreground(hi_win::system::poll_foreground(hwnd)));
-                if tick.is_multiple_of(3) {
-                    let notifs = hi_win::notifications::poll_notifications();
-                    if !notifs.is_empty() {
-                        let _ = tx.send(BgUpdate::Notifications(notifs));
-                    }
+                let notifs = hi_win::notifications::poll_notifications();
+                if !notifs.is_empty() || tick == 0 {
+                    let _ = tx.send(BgUpdate::Notifications(notifs));
                 }
                 if tick.is_multiple_of(20) {
                     if battray_enabled.load(Ordering::Relaxed) {
@@ -358,7 +359,7 @@ fn spawn_background_pollers(
                     }
                 }
                 tick = tick.wrapping_add(1);
-                std::thread::sleep(Duration::from_millis(1200));
+                std::thread::sleep(Duration::from_millis(1000));
             }
         });
 }
@@ -378,7 +379,10 @@ unsafe extern "system" fn island_wnd_proc(
     lp: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
+        WM_MOUSEACTIVATE => {
+            let allow = with_app(|app| app.island_ui.note_editing).unwrap_or(false);
+            return LRESULT(if allow { MA_ACTIVATE } else { MA_NOACTIVATE });
+        }
         WM_NCCALCSIZE => return LRESULT(0),
         WM_NCHITTEST => {
             let mut pt = POINT {
@@ -392,8 +396,8 @@ unsafe extern "system" fn island_wnd_proc(
             let hit = with_app(|app| {
                 let (px, py, pw, ph) = app.island_ui.pill_rect;
                 if app.rt.pose == IslandPose::Tucked {
-                    ((WINDOW_W - 200.0) * 0.5..=(WINDOW_W + 200.0) * 0.5).contains(&cx)
-                        && (0.0..=10.0).contains(&cy)
+                    ((WINDOW_W - 260.0) * 0.5..=(WINDOW_W + 260.0) * 0.5).contains(&cx)
+                        && (0.0..=16.0).contains(&cy)
                 } else {
                     cx >= px - 4.0 && cx <= px + pw + 4.0 && cy >= py - 2.0 && cy <= py + ph + 4.0
                 }
@@ -847,6 +851,22 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
             app.island_ui.last_active_at = Instant::now();
             app.island_ui.unhovered_at = None;
         }
+        IslandAction::ToastClicked => {
+            let target_tab = app.rt.active_toast_tab.take();
+            app.rt.active_toast = None;
+            if let Some(tab) = target_tab {
+                app.island_ui.switch_tab(&mut app.rt, tab, 1.0);
+            }
+            app.rt.pose = IslandPose::Expanded;
+            app.island_ui.last_active_at = Instant::now();
+            app.island_ui.unhovered_at = None;
+        }
+        IslandAction::OpenTab(tab) => {
+            app.island_ui.switch_tab(&mut app.rt, tab, 1.0);
+            app.rt.pose = IslandPose::Expanded;
+            app.island_ui.last_active_at = Instant::now();
+            app.island_ui.unhovered_at = None;
+        }
         IslandAction::SelectTab(tab) => {
             let tabs = app.rt.enabled_tabs();
             let old = tabs.iter().position(|&t| t == app.rt.active_tab).unwrap_or(0) as f32;
@@ -931,8 +951,15 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
         IslandAction::ShelfReveal(path) => hi_win::system::reveal_in_folder(&path),
         IslandAction::CopyClip(idx) => {
             if let Some(item) = app.rt.clipboard.items.get(idx) {
-                hi_win::clipboard::write_clipboard_text(&item.text);
-                app.island_ui.set_feedback("Copied");
+                let ok = match item.kind {
+                    hi_core::stores::ClipKind::Files if !item.files.is_empty() => {
+                        hi_win::clipboard::write_clipboard_files(&item.files)
+                    }
+                    _ => hi_win::clipboard::write_clipboard_text(&item.text),
+                };
+                if ok {
+                    app.island_ui.set_feedback("Copied");
+                }
             }
         }
         IslandAction::PinClip(id) => app.rt.clipboard.toggle_pin(&id),
@@ -1258,8 +1285,10 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
         IpcCommand::Toast(toast) => {
             let dur = Duration::from_millis(toast.duration_ms as u64);
             app.rt.active_toast = Some((toast, Instant::now() + dur));
+            app.rt.active_toast_tab = None;
             app.island_ui.last_active_at = Instant::now();
-            if app.rt.pose == IslandPose::Tucked && !app.island_ui.manually_hidden {
+            if app.rt.pose == IslandPose::Tucked && !app.island_ui.manually_hidden && !app.island_ui.fullscreen_tucked {
+                island_win::set_visible(app.island_hwnd, true);
                 app.rt.pose = IslandPose::Compact;
             }
             app.rt.motion.kick_pulse(36.0, 10.0);
@@ -1629,6 +1658,7 @@ fn main() {
             pending_hide_settings: false,
             pending_focus_island: false,
             last_click_through: Some(true),
+            last_activatable: false,
             prev_lbutton_down: false,
             external_drag: false,
             quit: false,
@@ -1780,10 +1810,86 @@ fn main() {
                         app.dirty_island = true;
                     }
                     BgUpdate::Notifications(list) => {
+                        let seeded = app.rt.notifications_seeded;
+                        let mut newest: Option<hi_core::stores::NotificationItem> = None;
+                        let mut any_added = false;
                         for n in list {
-                            app.rt.inbox.upsert(n);
+                            let cand = n.clone();
+                            if app.rt.inbox.upsert(n) {
+                                any_added = true;
+                                if seeded
+                                    && newest
+                                        .as_ref()
+                                        .is_none_or(|cur| cand.received_at >= cur.received_at)
+                                {
+                                    newest = Some(cand);
+                                }
+                            }
                         }
-                        app.dirty_island = true;
+                        if !seeded {
+                            app.rt.notifications_seeded = true;
+                        }
+                        if let Some(n) = newest {
+                            let title_raw = if !n.title.trim().is_empty() {
+                                n.title.trim()
+                            } else if !n.app_name.trim().is_empty() {
+                                n.app_name.trim()
+                            } else {
+                                "Notification"
+                            };
+                            let val_raw = if !n.body.trim().is_empty() {
+                                n.body.trim()
+                            } else if !n.app_name.trim().is_empty() && n.app_name.trim() != title_raw {
+                                n.app_name.trim()
+                            } else {
+                                ""
+                            };
+                            let title_clean: String = title_raw
+                                .replace(['\r', '\n'], " ")
+                                .chars()
+                                .take(42)
+                                .collect();
+                            let val_clean: String = val_raw
+                                .replace(['\r', '\n'], " ")
+                                .chars()
+                                .take(56)
+                                .collect();
+                            let ac = format!(
+                                "#{:02X}{:02X}{:02X}",
+                                (app.rt.settings.silhouette_rgb()[0] * 255.0).round() as u8,
+                                (app.rt.settings.silhouette_rgb()[1] * 255.0).round() as u8,
+                                (app.rt.settings.silhouette_rgb()[2] * 255.0).round() as u8,
+                            );
+                            let dur = Duration::from_millis(4800);
+                            app.rt.active_toast = Some((
+                                hi_core::ipc::LiveToast {
+                                    title: title_clean.clone(),
+                                    value: val_clean,
+                                    accent: Some(ac),
+                                    duration_ms: 4800,
+                                },
+                                Instant::now() + dur,
+                            ));
+                            app.rt.active_toast_tab = Some(crate::state::WidgetTab::Inbox);
+                            app.island_ui.last_active_at = Instant::now();
+                            if app.rt.pose == IslandPose::Tucked
+                                && !app.island_ui.manually_hidden
+                                && !app.island_ui.fullscreen_tucked
+                            {
+                                island_win::set_visible(app.island_hwnd, true);
+                                app.rt.pose = IslandPose::Compact;
+                            }
+                            if app.rt.pose == IslandPose::Expanded
+                                && app.rt.active_tab != crate::state::WidgetTab::Inbox
+                            {
+                                let fb: String = title_clean.chars().take(18).collect();
+                                app.island_ui.set_feedback(&fb);
+                            }
+                            app.rt.motion.kick_pulse(38.0, 12.0);
+                            app.dirty_island = true;
+                        } else if any_added {
+                            app.dirty_island = true;
+                        }
                     }
                     BgUpdate::BatTray(devs) => {
                         let cards = hi_win::battray::to_live_cards(&devs);
@@ -1828,6 +1934,7 @@ fn main() {
                         (app.rt.settings.silhouette_rgb()[1] * 255.0).round() as u8,
                         (app.rt.settings.silhouette_rgb()[2] * 255.0).round() as u8,
                     );
+                    let dur = Duration::from_millis(3200);
                     app.rt.active_toast = Some((
                         hi_core::ipc::LiveToast {
                             title: title.into(),
@@ -1835,8 +1942,18 @@ fn main() {
                             accent: Some(ac),
                             duration_ms: 3200,
                         },
-                        Instant::now(),
+                        Instant::now() + dur,
                     ));
+                    app.rt.active_toast_tab = Some(crate::state::WidgetTab::Focus);
+                    app.island_ui.last_active_at = Instant::now();
+                    if app.rt.pose == IslandPose::Tucked
+                        && !app.island_ui.manually_hidden
+                        && !app.island_ui.fullscreen_tucked
+                    {
+                        island_win::set_visible(app.island_hwnd, true);
+                        app.rt.pose = IslandPose::Compact;
+                    }
+                    app.rt.motion.kick_pulse(34.0, 10.0);
                     app.dirty_island = true;
                 }
                 if app.rt.pose != IslandPose::Tucked {
@@ -1882,9 +1999,9 @@ fn main() {
                 let (mon_l, mon_t, mon_w, _) = island_win::primary_monitor_rect();
                 let sc = island_win::dpi_scale(app.island_hwnd);
                 let inside = if app.rt.pose == IslandPose::Tucked {
-                    let tw = (200.0 * sc) as i32;
+                    let tw = (260.0 * sc) as i32;
                     let l = mon_l + (mon_w - tw) / 2;
-                    cx_px >= l && cx_px <= l + tw && cy_px >= mon_t && cy_px <= mon_t + (10.0 * sc) as i32
+                    cx_px >= l && cx_px <= l + tw && cy_px >= mon_t && cy_px <= mon_t + (16.0 * sc) as i32
                 } else {
                     let (px, py, pw, ph) = app.island_ui.pill_rect;
                     let win_l = mon_l + (mon_w - (WINDOW_W * sc) as i32) / 2;
@@ -1951,6 +2068,11 @@ fn main() {
                 && !app.island_ui.note_editing
             {
                 let delay = Duration::from_secs(app.rt.settings.auto_rehide_secs.clamp(1, 15) as u64);
+                let live_activity = app.rt.active_toast.is_some()
+                    || (app.rt.media.active && app.rt.media.playing)
+                    || app.rt.focus.running
+                    || app.rt.privacy.mic_in_use
+                    || app.rt.privacy.cam_in_use;
                 if app.rt.pose == IslandPose::Expanded
                     && app.island_ui.unhovered_at.is_some_and(|t| t.elapsed() >= delay)
                 {
@@ -1959,7 +2081,7 @@ fn main() {
                     app.island_ui.last_active_at = Instant::now();
                     app.dirty_island = true;
                 } else if app.rt.pose == IslandPose::Compact
-                    && app.rt.active_toast.is_none()
+                    && !live_activity
                     && app.island_ui.last_active_at.elapsed() >= delay
                 {
                     app.rt.pose = IslandPose::Tucked;
@@ -2000,15 +2122,38 @@ fn main() {
             break;
         }
 
-        let (pending_pick, show_settings, hide_settings, focus_island) = with_app(|app| {
+        let (pending_pick, show_settings, hide_settings, focus_island, want_activatable) = with_app(|app| {
             let pick = app.pending_color_pick.take();
             let show = std::mem::take(&mut app.pending_show_settings);
             let hide = std::mem::take(&mut app.pending_hide_settings);
             let focus = std::mem::take(&mut app.pending_focus_island);
-            (pick, show, hide, focus)
+            let activatable = app.island_ui.note_editing;
+            let changed = if app.last_activatable != activatable {
+                app.last_activatable = activatable;
+                Some(activatable)
+            } else {
+                None
+            };
+            (pick, show, hide, focus, changed)
         })
-        .unwrap_or((None, false, false, false));
+        .unwrap_or((None, false, false, false, None));
 
+        if let Some(activatable) = want_activatable
+            && island_hwnd != 0
+        {
+            unsafe {
+                let h = HWND(island_hwnd as *mut _);
+                let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                let next = if activatable {
+                    ex & !WS_EX_NOACTIVATE.0
+                } else {
+                    ex | WS_EX_NOACTIVATE.0
+                };
+                if next != ex {
+                    SetWindowLongW(h, GWL_EXSTYLE, next as i32);
+                }
+            }
+        }
         if hide_settings && settings_hwnd != 0 {
             unsafe {
                 let _ = ShowWindow(HWND(settings_hwnd as *mut _), SW_HIDE);
@@ -2024,7 +2169,9 @@ fn main() {
         }
         if focus_island && island_hwnd != 0 {
             unsafe {
-                let _ = SetForegroundWindow(HWND(island_hwnd as *mut _));
+                let h = HWND(island_hwnd as *mut _);
+                let _ = SetForegroundWindow(h);
+                let _ = SetFocus(Some(h));
             }
         }
         if let Some(target) = pending_pick {

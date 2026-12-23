@@ -293,6 +293,7 @@ impl InboxStore {
             return false;
         }
         self.items.insert(0, item);
+        self.items.sort_by_key(|a| std::cmp::Reverse(a.received_at));
         self.items.truncate(self.max_items);
         let _ = atomic_write(&self.path, &self.items);
         true
