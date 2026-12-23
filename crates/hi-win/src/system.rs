@@ -260,49 +260,73 @@ pub fn pick_color_dialog(owner_hwnd: isize, initial_hex: &str) -> Option<String>
     }
 }
 
-/// Opens a file, folder, or URL with the default Windows shell handler.
+/// Opens a file, folder, or URL asynchronously on an STA worker thread so `ShellExecuteW`
+/// never pumps Win32 messages on the UI thread (avoiding `RefCell` re-entrancy crashes).
 pub fn shell_open(target: &str) {
-    let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
-    let w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(w_verb.as_ptr()),
-            PCWSTR(w.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
+    let target = target.trim().to_string();
+    if target.is_empty() {
+        return;
     }
+    let _ = std::thread::Builder::new()
+        .name("hi-shell-open".into())
+        .spawn(move || {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+            let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(w_verb.as_ptr()),
+                    PCWSTR(w.as_ptr()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        });
 }
 
-/// Ensures `dir` exists and opens it via the user's default Folder shell handler (e.g. Rustyfiles),
-/// falling back to `explorer.exe` if `ShellExecuteW` fails.
+/// Ensures `dir` exists and opens it asynchronously via the user's default Folder shell handler
+/// (e.g. Rustyfiles), falling back to `explorer.exe` if `ShellExecuteW` fails.
 pub fn open_folder(dir: &Path) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let _ = std::fs::create_dir_all(dir);
-    let path_str = dir.to_string_lossy();
-    let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
-    let w_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(w_verb.as_ptr()),
-            PCWSTR(w_path.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as isize) > 32 {
-        return true;
-    }
-    std::process::Command::new("explorer.exe")
-        .arg(dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
+    let dir_buf = dir.to_path_buf();
+    std::thread::Builder::new()
+        .name("hi-open-folder".into())
+        .spawn(move || {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let path_str = dir_buf.to_string_lossy();
+            let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let w_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let res = unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let r = ShellExecuteW(
+                    None,
+                    PCWSTR(w_verb.as_ptr()),
+                    PCWSTR(w_path.as_ptr()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+                r
+            };
+            if (res.0 as isize) <= 32 {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&dir_buf)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+        })
         .is_ok()
 }
 
@@ -340,52 +364,63 @@ pub fn system_prefers_dark() -> bool {
     if ok { val == 0 } else { true }
 }
 
-/// Launches an add-on executable, script, or URL cleanly with its own working directory.
+/// Launches an add-on executable, script, or URL asynchronously on an STA worker thread
+/// with its own working directory so `ShellExecuteW` never blocks or re-enters the UI thread.
 pub fn launch_command(cmd: &str) {
-    let trimmed = cmd.trim();
+    let trimmed = cmd.trim().to_string();
     if trimmed.is_empty() {
         return;
     }
-    let (exe_str, args_str): (&str, Option<&str>) = if let Some(rest) = trimmed.strip_prefix('"') {
-        if let Some(end_q) = rest.find('"') {
-            let exe = &rest[..end_q];
-            let args = rest[end_q + 1..].trim();
-            (exe, if args.is_empty() { None } else { Some(args) })
-        } else {
-            (trimmed, None)
-        }
-    } else if Path::new(trimmed).exists()
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-    {
-        (trimmed, None)
-    } else if let Some((exe, args)) = trimmed.split_once(char::is_whitespace) {
-        (exe, Some(args.trim()))
-    } else {
-        (trimmed, None)
-    };
+    let _ = std::thread::Builder::new()
+        .name("hi-launch-cmd".into())
+        .spawn(move || {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
-    let p = Path::new(exe_str);
-    let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
-    let w_path: Vec<u16> = exe_str.encode_utf16().chain(std::iter::once(0)).collect();
-    let w_args: Option<Vec<u16>> =
-        args_str.map(|a| a.encode_utf16().chain(std::iter::once(0)).collect());
-    let w_dir: Option<Vec<u16>> = p
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty() && d.exists())
-        .map(|d| d.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect());
-    let args_ptr = w_args.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
-    let dir_ptr = w_dir.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(w_verb.as_ptr()),
-            PCWSTR(w_path.as_ptr()),
-            args_ptr,
-            dir_ptr,
-            SW_SHOWNORMAL,
-        );
-    }
+            let (exe_str, args_str): (&str, Option<&str>) = if let Some(rest) = trimmed.strip_prefix('"') {
+                if let Some(end_q) = rest.find('"') {
+                    let exe = &rest[..end_q];
+                    let args = rest[end_q + 1..].trim();
+                    (exe, if args.is_empty() { None } else { Some(args) })
+                } else {
+                    (trimmed.as_str(), None)
+                }
+            } else if Path::new(&trimmed).exists()
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+            {
+                (trimmed.as_str(), None)
+            } else if let Some((exe, args)) = trimmed.split_once(char::is_whitespace) {
+                (exe, Some(args.trim()))
+            } else {
+                (trimmed.as_str(), None)
+            };
+
+            let p = Path::new(exe_str);
+            let w_verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let w_path: Vec<u16> = exe_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let w_args: Option<Vec<u16>> =
+                args_str.map(|a| a.encode_utf16().chain(std::iter::once(0)).collect());
+            let w_dir: Option<Vec<u16>> = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty() && d.exists())
+                .map(|d| d.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect());
+            let args_ptr = w_args.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+            let dir_ptr = w_dir.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+            unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(w_verb.as_ptr()),
+                    PCWSTR(w_path.as_ptr()),
+                    args_ptr,
+                    dir_ptr,
+                    SW_SHOWNORMAL,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        });
 }
 
 /// Enables or disables starting ISLEit automatically with Windows (HKCU Run).

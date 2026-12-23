@@ -17,7 +17,7 @@
 
 Grab the latest release from [GitHub Releases](https://github.com/jokwa135/isleit/releases):
 
-- **Windows (x64)**: Run `ISLEit-Setup-0.2.1-x64.exe` or download `isleit-0.2.1-win-x64.zip` (extract and run `isleit.exe`, or run `install.ps1` to install into `%LOCALAPPDATA%\Programs\ISLEit`, create a Start Menu shortcut, and sync the Rustyfiles add-on slot if present).
+- **Windows (x64)**: Run `ISLEit-Setup-0.2.2-x64.exe` or download `isleit-0.2.2-win-x64.zip` (extract and run `isleit.exe`, or run `install.ps1` to install into `%LOCALAPPDATA%\Programs\ISLEit`, create a Start Menu shortcut, and sync the Rustyfiles add-on slot if present).
 
 ## Building & Testing
 

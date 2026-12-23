@@ -73,6 +73,9 @@ struct AppState {
     dirty_island: bool,
     dirty_settings: bool,
     pending_color_pick: Option<ColorTarget>,
+    pending_show_settings: bool,
+    pending_hide_settings: bool,
+    pending_focus_island: bool,
     last_click_through: Option<bool>,
     prev_lbutton_down: bool,
     external_drag: bool,
@@ -89,7 +92,12 @@ thread_local! {
 static REVEAL_WAKE: AtomicBool = AtomicBool::new(false);
 
 fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
-    APP.with(|cell| cell.borrow_mut().as_mut().map(f))
+    APP.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        guard.as_mut().map(f)
+    })
 }
 
 fn parse_data_dir(args: &[String]) -> PathBuf {
@@ -663,7 +671,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_CLOSE => {
             with_app(|app| {
                 app.settings_open = false;
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                app.pending_hide_settings = true;
             });
             return LRESULT(0);
         }
@@ -678,30 +686,34 @@ unsafe extern "system" fn settings_wnd_proc(
             let scale = island_win::dpi_scale(hwnd.0 as isize);
             let x = loword_i16(lp.0) / scale;
             let y = hiword_i16(lp.0) / scale;
-            with_app(|app| {
+            let drag_move = with_app(|app| {
                 app.settings_ui.cursor = (x, y);
                 if let Some((sx, sy, wx, wy)) = app.dragging_settings {
-                    if let Some((cx, cy)) = hi_win::system::cursor_pos() {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            wx + (cx - sx),
-                            wy + (cy - sy),
-                            0,
-                            0,
-                            windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-                        );
-                    }
+                    hi_win::system::cursor_pos().map(|(cx, cy)| (wx + (cx - sx), wy + (cy - sy)))
                 } else if let Some((sl, sl_x, sl_w)) = app.settings_ui.active_slider {
                     let v = ((x - sl_x) / sl_w.max(1.0)).clamp(0.0, 1.0);
                     apply_settings_slider(app, sl, v);
                     app.dirty_settings = true;
                     app.dirty_island = true;
+                    None
                 } else {
                     app.dirty_settings = true;
+                    None
                 }
-            });
+            })
+            .flatten();
+            if let Some((nx, ny)) = drag_move {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                );
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -771,7 +783,7 @@ unsafe extern "system" fn settings_wnd_proc(
             if wp.0 as u16 == VK_ESCAPE.0 {
                 with_app(|app| {
                     app.settings_open = false;
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    app.pending_hide_settings = true;
                 });
             }
             return LRESULT(0);
@@ -797,13 +809,8 @@ fn open_settings_window(app: &mut AppState) {
     if app.settings_hwnd != 0 {
         app.settings_open = true;
         app.dirty_settings = true;
-        unsafe {
-            let h = HWND(app.settings_hwnd as *mut _);
-            let _ = ShowWindow(h, SW_SHOW);
-            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            let _ = SetForegroundWindow(h);
-        }
+        app.pending_hide_settings = false;
+        app.pending_show_settings = true;
     }
 }
 
@@ -940,9 +947,7 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
             app.island_ui.note_editing = !app.island_ui.note_editing;
             if app.island_ui.note_editing {
                 app.island_ui.note_draft.clear();
-                unsafe {
-                    let _ = SetForegroundWindow(HWND(app.island_hwnd as *mut _));
-                }
+                app.pending_focus_island = true;
             }
         }
         IslandAction::NotePaste => {
@@ -1033,9 +1038,8 @@ fn handle_settings_action(app: &mut AppState, act: SettingsAction) {
     match act {
         SettingsAction::Close => {
             app.settings_open = false;
-            unsafe {
-                let _ = ShowWindow(HWND(app.settings_hwnd as *mut _), SW_HIDE);
-            }
+            app.pending_show_settings = false;
+            app.pending_hide_settings = true;
         }
         SettingsAction::SelectPage(p) => app.settings_ui.select_page(p),
         SettingsAction::SetShape(sh) => {
@@ -1621,6 +1625,9 @@ fn main() {
             dirty_island: true,
             dirty_settings: true,
             pending_color_pick: None,
+            pending_show_settings: false,
+            pending_hide_settings: false,
+            pending_focus_island: false,
             last_click_through: Some(true),
             prev_lbutton_down: false,
             external_drag: false,
@@ -1943,7 +1950,7 @@ fn main() {
                 && !app.settings_open
                 && !app.island_ui.note_editing
             {
-                let delay = Duration::from_secs(app.rt.settings.auto_rehide_secs.max(3) as u64);
+                let delay = Duration::from_secs(app.rt.settings.auto_rehide_secs.clamp(1, 15) as u64);
                 if app.rt.pose == IslandPose::Expanded
                     && app.island_ui.unhovered_at.is_some_and(|t| t.elapsed() >= delay)
                 {
@@ -1993,7 +2000,33 @@ fn main() {
             break;
         }
 
-        let pending_pick = with_app(|app| app.pending_color_pick.take()).flatten();
+        let (pending_pick, show_settings, hide_settings, focus_island) = with_app(|app| {
+            let pick = app.pending_color_pick.take();
+            let show = std::mem::take(&mut app.pending_show_settings);
+            let hide = std::mem::take(&mut app.pending_hide_settings);
+            let focus = std::mem::take(&mut app.pending_focus_island);
+            (pick, show, hide, focus)
+        })
+        .unwrap_or((None, false, false, false));
+
+        if hide_settings && settings_hwnd != 0 {
+            unsafe {
+                let _ = ShowWindow(HWND(settings_hwnd as *mut _), SW_HIDE);
+            }
+        } else if show_settings && settings_hwnd != 0 {
+            unsafe {
+                let h = HWND(settings_hwnd as *mut _);
+                let _ = ShowWindow(h, SW_SHOW);
+                let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                let _ = SetForegroundWindow(h);
+            }
+        }
+        if focus_island && island_hwnd != 0 {
+            unsafe {
+                let _ = SetForegroundWindow(HWND(island_hwnd as *mut _));
+            }
+        }
         if let Some(target) = pending_pick {
             let cur = with_app(|app| get_target_color(&app.rt.settings, target).to_string())
                 .unwrap_or_else(|| "#0A84FF".to_string());
