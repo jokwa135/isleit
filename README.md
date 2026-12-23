@@ -1,12 +1,61 @@
-# ISLEit
+<div align="center">
+  <img src="assets/isleit-256.png" width="96" height="96" alt="ISLEit logo" />
+  <h1>ISLEit</h1>
+  <p><strong>Lightweight, single-swapchain native Rust Dynamic Live Dashboard &amp; HyperGlass island for Windows</strong></p>
+  <p>
+    <a href="https://github.com/jokwa135/isleit/releases/latest"><img src="https://img.shields.io/github/v/release/jokwa135/isleit?style=flat-square&color=E86C7A" alt="Latest Release" /></a>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
+    <img src="https://img.shields.io/badge/built%20with-Rust-CE422B?style=flat-square&logo=rust" alt="Built with Rust" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4ADE80?style=flat-square" alt="MIT License" /></a>
+    <a href="https://buymeacoffee.com/jokwa135"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+  </p>
+</div>
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/jokwa135)
+**ISLEit** is a native Rust Dynamic Live Dashboard and HyperGlass island companion for Windows (and Rustyfiles add-on), with cross-platform `hi-core` and CI packaging for Windows, macOS, and Linux.
 
-**ISLEit** is a lightweight, single-swapchain native Rust Dynamic Live Dashboard and HyperGlass island companion for Windows (and Rustyfiles add-on), with cross-platform `hi-core` and CI packaging for Windows, macOS, and Linux.
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/compact.png" alt="ISLEit Compact Pill" /><br />
+  <sub>Compact Pill</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/dashboard.png" alt="ISLEit Live Dashboard (Dark)" /><br />
+      <sub>Live Dashboard (Dark)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/dashboard-light.png" alt="ISLEit Live Dashboard (Light)" /><br />
+      <sub>Live Dashboard (Light)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/battery.png" alt="ISLEit Battery Tab with BatTray sparkline" /><br />
+      <sub>Battery &amp; Peripherals (BatTray)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/focus.png" alt="ISLEit Focus Pomodoro and Zen Noise" /><br />
+      <sub>Focus Timer &amp; WASAPI Zen Noise</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings.png" alt="ISLEit HyperGlass Settings" /><br />
+      <sub>HyperGlass Style Settings</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/about.png" alt="ISLEit About Page" /><br />
+      <sub>About</sub>
+    </td>
+  </tr>
+</table>
 
 ## Highlights
 
-- **Unified Native GPU Engine (`hi-glass`)**: Single Direct3D 11 + DirectWrite + DirectComposition swapchain (`3.45 MB` release binary, zero Direct2D, zero glass-vs-UI frame lag, VSync-locked spring motion, refractive Liquid Glass controls).
+- **Unified Native GPU Engine (`hi-glass`)**: Single Direct3D 11 + DirectWrite + DirectComposition swapchain (`3.47 MiB` release binary, zero Direct2D, zero glass-vs-UI frame lag, VSync-locked spring motion, refractive Liquid Glass controls).
 - **4 Island Shapes**: **Pill** (floating), **Notch** (bonded flush to top edge), **Slim** (thin top bar), and **Dock** (compact capsule), with **Dock** or **Dots** navigation.
 - **Full Visual Customization**: Opacity, Frost, Tint, Refraction, and Saturation sliders, per-mode Background, Big Text, Small Text, Rim Glow, and Text Glow colors (native OS color pickers), plus live Rustyfiles theme & font sync.
 - **Live Small-Screen Dashboard**: `Live`, `Media` (SMTC + live spectrum), `Battery` (BatTray peripherals + discharge sparklines), `Focus` (Pomodoro ring + WASAPI Zen noise + dim overlay), `Mixer` (Master + per-app WASAPI), `Shelf` (drag-and-drop + Quick Zip), `Clips`, `Notes`, `Inbox` (standalone OS notification capture), `Add-ons`, and `Clock` (12h/24h + customizable World Clocks).
