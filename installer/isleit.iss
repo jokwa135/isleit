@@ -1,8 +1,8 @@
 #define MyAppName "ISLEit"
 #ifndef MyAppVersion
-#define MyAppVersion "0.2.2"
+#define MyAppVersion "0.2.3"
 #endif
-#define MyAppPublisher "Joshua Santillan"
+#define MyAppPublisher "jokwa135"
 #define MyAppURL "https://github.com/jokwa135/isleit"
 #define MyAppExeName "isleit.exe"
 

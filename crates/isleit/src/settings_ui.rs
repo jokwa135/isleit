@@ -611,7 +611,7 @@ impl SettingsUi {
         let mut ry = y + hero_h + 24.0;
         let rows: [(&str, &str); 4] = [
             ("Version", concat!("v", env!("CARGO_PKG_VERSION"))),
-            ("Author", "Joshua Santillan"),
+            ("Author", "jokwa135"),
             ("License", "MIT"),
             ("Source", "github.com/jokwa135/isleit"),
         ];
