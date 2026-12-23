@@ -5,12 +5,21 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
 
 jobs:
   core-cross-platform:
     strategy:
+      fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -19,11 +28,19 @@ jobs:
         run: cargo test -p hi-core
 
   windows-release:
-    needs: core-cross-platform
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $v = $tag.TrimStart('v')
+          if (-not $v -or $v -eq 'main') { $v = '0.2.1' }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$v" >> $env:GITHUB_OUTPUT
       - name: Test workspace
         run: cargo test --workspace
       - name: Build release binary
@@ -31,14 +48,25 @@ jobs:
       - name: Build Windows portable ZIP and Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart('v')
-          if (-not $ver) { $ver = "0.2.0" }
-          .\installer\build-win-dist.ps1 -Version $ver
+          .\installer\build-win-dist.ps1 -Version "${{ steps.ver.outputs.version }}"
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: isleit-windows-x64
           path: |
+            dist/*.zip
+            dist/*.exe
+            dist/SHA256SUMS.txt
+      - name: Attach Windows artifacts to GitHub Release
+        if: startsWith(steps.ver.outputs.tag, 'v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ISLEit ${{ steps.ver.outputs.tag }}
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: |
             dist/*.zip
             dist/*.exe
             dist/SHA256SUMS.txt

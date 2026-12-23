@@ -798,7 +798,8 @@ impl IslandUi {
 
         let slide_a = (1.0 - (self.tab_slide.value.abs() / 24.0)).clamp(0.35, 1.0) * alpha;
         self.list_max_scroll = 0;
-        c.push_clip_rect(px + pad - 2.0, content_y - 2.0, content_w + 4.0, content_h + 4.0);
+        // Leave room around the content for text and bar halos; the rounded panel clip still bounds them
+        c.push_clip_rect(px + pad - 12.0, content_y - 10.0, content_w + 22.0, content_h + 18.0);
         match rt.active_tab {
             WidgetTab::Live => self.draw_tab_live(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
             WidgetTab::Media => self.draw_tab_media(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
@@ -1157,12 +1158,12 @@ impl IslandUi {
                 } else {
                     draw_status_led(c, cx + 18.0, plug_y + 19.0, 3.5, ac);
                 }
-                c.draw_glow_text_font(&pal.ui_font, &card.title, cx + 36.0, plug_y + 4.0, cw - 84.0, 16.0, 11.2, FontWeight::SemiBold, big, glow, TextAlign::Left);
-                c.draw_text_font(&pal.ui_font, &card.sub, cx + 36.0, plug_y + 19.5, cw - 84.0, 14.0, 10.0, FontWeight::Normal, small, TextAlign::Left);
-                c.draw_glow_text_font(&pal.display_font, &card.value, cx + cw - 52.0, plug_y + 9.0, 42.0, 20.0, 11.8, FontWeight::Bold, ac, val_glow, TextAlign::Right);
                 if let Some(p) = card.progress {
                     draw_progress_bar(c, cx + 12.0, plug_y + 34.0, cw - 24.0, 3.0, p, tone, pal, a);
                 }
+                c.draw_glow_text_font(&pal.ui_font, &card.title, cx + 36.0, plug_y + 3.0, cw - 84.0, 16.0, 11.2, FontWeight::SemiBold, big, glow, TextAlign::Left);
+                c.draw_text_font(&pal.ui_font, &card.sub, cx + 36.0, plug_y + 17.0, cw - 84.0, 14.0, 10.0, FontWeight::Normal, small, TextAlign::Left);
+                c.draw_glow_text_font(&pal.display_font, &card.value, cx + cw - 52.0, plug_y + 9.0, 42.0, 20.0, 11.8, FontWeight::Bold, ac, val_glow, TextAlign::Right);
                 if !card.command.is_empty() {
                     self.hits.push(HitTarget {
                         x: cx,

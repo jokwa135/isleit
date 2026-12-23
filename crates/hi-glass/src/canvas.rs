@@ -973,7 +973,8 @@ impl UiGpuRenderer {
         let res = if min_x > max_x || min_y > max_y {
             CachedText::Empty
         } else {
-            let radius = (2.8 * scale).round().clamp(3.0, 10.0) as usize;
+            // Halo width follows glyph size so small labels keep a letter-shaped glow instead of a solid plate
+            let radius = (size * 0.13 * scale).round().clamp(2.0, 10.0) as usize;
             let pad = radius * 3;
             let core_w = max_x - min_x + 1;
             let core_h = max_y - min_y + 1;
@@ -985,7 +986,7 @@ impl UiGpuRenderer {
                 let drow = (y + pad) * gw + pad;
                 padded[drow..drow + core_w].copy_from_slice(&alpha[srow..srow + core_w]);
             }
-            let blurred = separable_gaussian_blur(&padded, gw, gh, radius, 1.85);
+            let blurred = separable_gaussian_blur(&padded, gw, gh, radius, 2.1);
             match Self::create_srv_from_bytes(&self.device, gw as u32, gh as u32, gw as u32, DXGI_FORMAT_R8_UNORM, &blurred) {
                 Ok(srv) => CachedText::Glyphs {
                     srv,
@@ -1023,7 +1024,7 @@ fn separable_gaussian_blur(src: &[u8], w: usize, h: usize, radius: usize, gain: 
                 }
             }
             for x in 0..w {
-                let add_idx = x + radius + 1;
+                let add_idx = x + radius;
                 if add_idx < w && x > 0 {
                     sum += a[row + add_idx];
                 }
@@ -1042,7 +1043,7 @@ fn separable_gaussian_blur(src: &[u8], w: usize, h: usize, radius: usize, gain: 
                 }
             }
             for y in 0..h {
-                let add_idx = y + radius + 1;
+                let add_idx = y + radius;
                 if add_idx < h && y > 0 {
                     sum += b[add_idx * w + x];
                 }
@@ -1914,12 +1915,8 @@ impl<'a> Canvas<'a> {
             self.ensure_srv(Some(srv));
             let gx = x + off_x;
             let gy = y + off_y;
-            let outer_col = Color::from_rgb_arr(rgb, (inten * 0.92 * color.a).clamp(0.0, 0.95)).to_arr();
-            self.push_quad(gx, gy, gx + gw, gy + gh, 0.0, 0.0, 1.0, 1.0, outer_col, [0.0, 0.0, 0.0, 1.0]);
-            if inten > 0.35 {
-                let inner_col = Color::from_rgb_arr(rgb, (inten * 0.55 * color.a).clamp(0.0, 0.65)).to_arr();
-                self.push_quad(gx, gy, gx + gw, gy + gh, 0.0, 0.0, 1.0, 1.0, inner_col, [0.0, 0.0, 0.0, 1.0]);
-            }
+            let halo_col = Color::from_rgb_arr(rgb, (inten * 0.92 * color.a).clamp(0.0, 0.95)).to_arr();
+            self.push_quad(gx, gy, gx + gw, gy + gh, 0.0, 0.0, 1.0, 1.0, halo_col, [0.0, 0.0, 0.0, 1.0]);
         }
         let CachedText::Glyphs { srv, off_x, off_y, w: tw, h: th } =
             self.ui.get_text_cached(font, text, w, h, size, weight, align, scale_mag)
@@ -2240,9 +2237,11 @@ mod tests {
     fn gaussian_blur_spreads_alpha_smoothly() {
         let mut src = vec![0u8; 15 * 15];
         src[7 * 15 + 7] = 255;
-        let blurred = separable_gaussian_blur(&src, 15, 15, 3, 1.5);
+        let blurred = separable_gaussian_blur(&src, 15, 15, 2, 8.0);
         assert!(blurred[7 * 15 + 7] > blurred[7 * 15 + 9]);
         assert!(blurred[7 * 15 + 9] > 0);
+        assert_eq!(blurred[7 * 15 + 9], blurred[7 * 15 + 5]);
+        assert_eq!(blurred[9 * 15 + 7], blurred[5 * 15 + 7]);
         assert_eq!(blurred[0], 0);
     }
 }
