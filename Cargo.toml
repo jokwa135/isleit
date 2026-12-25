@@ -27,7 +27,7 @@ env_logger = "0.11"
 crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-jiff = { version = "1", default-features = false, features = ["std", "serde", "tz-system", "tz-fat", "tzdb-bundle-platform"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde", "tz-system", "tz-fat", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 dirs = "6"
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
