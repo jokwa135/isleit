@@ -285,8 +285,8 @@ fn installed_exe(custom: &str) -> Option<PathBuf> {
     places.into_iter().find(|p| p.is_file())
 }
 
-/// The program at the other end of a pipe.
-fn server_program(pipe: &File) -> Option<PathBuf> {
+/// The program at the other end of a pipe, and its process id.
+fn server_program(pipe: &File) -> Option<(PathBuf, u32)> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows::Win32::System::Threading::{
@@ -301,7 +301,7 @@ fn server_program(pipe: &File) -> Option<PathBuf> {
         let _ = CloseHandle(process);
         got.ok()?;
     }
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    Some((PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])), pid))
 }
 
 struct Link {
@@ -319,8 +319,12 @@ impl Link {
                 (Ok(a), Ok(b)) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
                 _ => false,
             };
-            if !server_program(&pipe).is_some_and(|p| same(&p, exe)) {
+            let Some((_, pid)) = server_program(&pipe).filter(|(p, _)| same(p, exe)) else {
                 return Err("Another program is answering for Tandem.".into());
+            };
+            // Tests run a second Tandem on a desktop of their own, which is not the user's
+            if !hi_win::windows::on_this_desktop(pid) {
+                return Err("Tandem is being tested.".into());
             }
         }
         let mut line = json!({ "protocol": "howl-ipc/1", "call": call, "args": args }).to_string();

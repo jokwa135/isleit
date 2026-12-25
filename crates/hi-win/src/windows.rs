@@ -71,6 +71,21 @@ pub fn list_open() -> Vec<OpenWindow> {
     out
 }
 
+/// Whether a program has any window on the user's desktop, shown or not.
+pub fn on_this_desktop(pid: u32) -> bool {
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows_core::BOOL {
+        let search = &mut *(lp.0 as *mut (u32, bool));
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        search.1 |= pid == search.0;
+        (!search.1).into()
+    }
+    let mut search = (pid, false);
+    // Ends early, which counts as an error, once a window is found
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize)) };
+    search.1
+}
+
 pub fn is_open(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
