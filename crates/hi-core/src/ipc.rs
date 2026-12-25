@@ -59,7 +59,7 @@ pub enum IpcCommand {
     SetVolumeStyle(VolumeStyle),
     /// Sends the island to a spot on its screen.
     Move(Spot),
-    /// Plays a link or a video file in the Screen section.
+    /// Turns the island into a screen that plays a link or a video file.
     Watch(String),
     SetClock12h(bool),
     SetOpacity(f32),

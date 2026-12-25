@@ -263,7 +263,6 @@ pub fn tab_icon(tab: WidgetTab) -> icons::IconDef {
         WidgetTab::Plugins => icons::CPU,
         WidgetTab::Clock => icons::GLOBE,
         WidgetTab::Tandem => icons::MIC,
-        WidgetTab::Screen => icons::PLAY,
     }
 }
 

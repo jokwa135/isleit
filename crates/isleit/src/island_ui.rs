@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use hi_core::focus::FocusPhase;
 use hi_core::dock::{Outline, Phase, Rect, corner_outline};
 use hi_core::physics::{IslandPose, Spring, compact_look};
-use hi_core::settings::{AmbientNoise, MAX_LEN, MAX_SIDE, MIN_LEN, NavStyle, PANEL_ZOOM};
+use hi_core::settings::{AmbientNoise, MAX_LEN, MAX_SIDE, MIN_LEN, NavStyle, PANEL_ZOOM, SCREEN_W};
 use hi_core::stores::{ClipItem, NoteItem, NotificationItem, ShelfItem};
 use hi_glass::canvas::{Canvas, Color, FontWeight, TextAlign};
 use jiff::{Timestamp, ZonedDateTime};
@@ -37,8 +37,11 @@ use crate::volume::{self, VolumeMotion};
 
 const EXPANDED_W: f32 = 440.0;
 const PEEK_OPACITY: f32 = 0.25;
-/// Height of the screen section around its picture.
-const SCREEN_HEAD: f32 = 50.0;
+/// Tallest picture that still fits in the island's window.
+const SCREEN_MAX_H: f32 = 460.0;
+/// How much rounder the picture gets in the corners that resize it. That leaves a thin crescent for the mark, and a
+/// player's own buttons stay free.
+const EDGE: f32 = 24.0;
 /// How close to an edge the pointer grabs it.
 const GRIP: f32 = 9.0;
 
@@ -111,14 +114,11 @@ pub enum IslandAction {
     Type(Field),
     Submit,
     DropTo(Choice),
-    ScreenShow(isize),
-    ScreenPickFile,
-    /// Opens an app or pinned page from the Screen section's home.
-    ScreenGo(String),
-    ScreenList,
     ScreenBack,
-    /// Pins the open page to the home, or takes it off.
-    ScreenPin,
+    /// The title over the picture, which carries the island.
+    ScreenHandle,
+    /// Goes to the island's sections while the picture keeps playing.
+    ScreenAside,
     ScreenOpen,
     ScreenClose,
 }
@@ -215,8 +215,14 @@ pub struct IslandUi {
     pub grip: Option<Grip>,
     pub typing: Option<Field>,
     pub draft: String,
-    /// Where the live picture goes, in window CSS px.
-    pub screen_body: Option<Rect>,
+    /// The picture's corner in physical px while it is carried or flies to a spot.
+    pub fly: Option<(f32, f32)>,
+    /// Where the hand holds it, from its corner.
+    hold: (f32, f32),
+    /// How far the controls over the picture are out, 0 to 1.
+    pub bar: Spring,
+    /// When the pointer last moved over the picture, and where it was.
+    pub stirred: Option<(Instant, (f32, f32))>,
     /// Idle motion is off in Windows' settings.
     pub still: bool,
     started: Instant,
@@ -295,7 +301,10 @@ impl IslandUi {
             grip: None,
             typing: None,
             draft: String::new(),
-            screen_body: None,
+            fly: None,
+            hold: (0.0, 0.0),
+            bar: Spring::new(0.0, 420.0, 34.0),
+            stirred: None,
             still: false,
             started: Instant::now(),
             row_spans: Vec::new(),
@@ -457,21 +466,24 @@ impl IslandUi {
             WidgetTab::Plugins => 236.0,
             WidgetTab::Clock => 218.0,
             WidgetTab::Tandem => 266.0,
-            WidgetTab::Screen => 262.0,
         };
         if rt.settings.nav_style == NavStyle::Dots {
             h = (h - 34.0).max(168.0);
         }
-        if let (WidgetTab::Screen, Some(_)) = (rt.active_tab, &rt.screen.source) {
-            // The panel takes the picture's shape
-            let pic = (EXPANDED_W - 20.0) / rt.screen.aspect.clamp(0.8, 2.6);
-            h = (pic + SCREEN_HEAD).clamp(170.0, 330.0);
-        }
         (EXPANDED_W, h)
+    }
+
+    /// Size of the island while it is a screen: the picture's own shape.
+    pub fn picture_size(&self, rt: &IslandRuntime) -> (f32, f32) {
+        let aspect = rt.screen.aspect.clamp(0.5, 3.2);
+        let w = rt.settings.screen_w.clamp(SCREEN_W.0, SCREEN_W.1).min(SCREEN_MAX_H * aspect);
+        (w, w / aspect)
     }
 
     pub fn is_settled(&self, rt: &IslandRuntime) -> bool {
         let base = rt.motion.is_settled()
+            && self.fly.is_none()
+            && self.bar.is_settled()
             && self.place.dock.is_none()
             && self.bubble.is_settled()
             && self.expand_alpha.is_settled()
@@ -613,7 +625,10 @@ impl IslandUi {
         self.zoom = zoom;
         let (thick, ..) = compact_look(rt.settings.shape);
         let mut say_panel = false;
-        let size = if rt.pose == IslandPose::Expanded {
+        let showing = rt.showing() && rt.pose == IslandPose::Expanded;
+        let size = if showing {
+            self.picture_size(rt)
+        } else if rt.pose == IslandPose::Expanded {
             let (w, h) = self.expanded_size(rt);
             (w * zoom, h * zoom)
         } else {
@@ -637,9 +652,7 @@ impl IslandUi {
                 rt.relayout = true;
             }
             let key = format!("{:?}", l.spot);
-            // Whatever is playing on the Screen section comes along
-            if rt.screen.source.is_none()
-                && let Some(tab) = rt.settings.spot_tabs.get(&key).and_then(|t| WidgetTab::from_name(t))
+            if let Some(tab) = rt.settings.spot_tabs.get(&key).and_then(|t| WidgetTab::from_name(t))
                 && rt.enabled_tabs().contains(&tab)
             {
                 rt.active_tab = tab;
@@ -655,6 +668,17 @@ impl IslandUi {
         if self.peeking {
             rt.motion.opacity.set_target(PEEK_OPACITY);
         }
+        if showing && self.fly.is_some() {
+            // Only the picture travels
+            rt.motion.opacity.snap(0.0);
+        }
+        if showing {
+            self.step_flight(rt, dt);
+        } else {
+            self.fly = None;
+        }
+        self.step_bar(rt, showing);
+        self.bar.step(dt);
         if let Some(d) = self.place.dock.as_ref().filter(|d| d.phase != Phase::Rest) {
             // While it moves, its own motion shapes it; the springs wait where it will come to rest
             let spot = d.place.spot;
@@ -681,7 +705,6 @@ impl IslandUi {
         if rt.pose != IslandPose::Expanded {
             self.tab_switch.cancel();
             self.rows = ListMotion::default();
-            self.screen_body = None;
         }
         if self.wants_bubble(rt) {
             self.bubble_shows = self.lives(rt).get(1).copied();
@@ -746,6 +769,77 @@ impl IslandUi {
         face_moved || carried || !was_settled || !self.is_settled(rt)
     }
 
+    /// Takes the picture along from where it rests. `px` is the hand on screen.
+    pub fn start_flight(&mut self, px: (i32, i32)) {
+        let (k, o) = (self.place.scale(), self.place.origin);
+        let at = (self.rest.x * k + o.0 as f32, self.rest.y * k + o.1 as f32);
+        self.fly = Some(at);
+        self.hold = (px.0 as f32 - at.0, px.1 as f32 - at.1);
+    }
+
+    /// Moves the picture with the hand, or on to where the island lands.
+    fn step_flight(&mut self, rt: &IslandRuntime, dt: f32) {
+        let Some(at) = self.fly else { return };
+        if self.place.is_held() {
+            if let Some(px) = hi_win::system::cursor_pos() {
+                self.fly = Some((px.0 as f32 - self.hold.0, px.1 as f32 - self.hold.1));
+            }
+            return;
+        }
+        let (w, h) = self.picture_size(rt);
+        let to = self.place.landing(&rt.settings, w, h);
+        let k = 1.0 - (-dt / 0.075).exp();
+        let next = (at.0 + (to.0 - at.0) * k, at.1 + (to.1 - at.1) * k);
+        let there = (to.0 - next.0).hypot(to.1 - next.1) < 0.6;
+        // The island has to be whole again underneath before it shows
+        let whole = self.place.dock.is_none() && rt.motion.width.is_settled() && rt.motion.height.is_settled() && rt.motion.fill.is_settled();
+        self.fly = if there && whole { None } else { Some(if there { to } else { next }) };
+    }
+
+    /// The controls come when the pointer stirs over the picture and leave again when it rests.
+    fn step_bar(&mut self, rt: &IslandRuntime, showing: bool) {
+        const LINGER: Duration = Duration::from_millis(1800);
+        let at = self.pointer.filter(|&(x, y)| showing && self.rest.contains(x, y));
+        match (at, self.stirred) {
+            (None, _) => self.stirred = None,
+            (Some(p), Some((_, old))) if (p.0 - old.0).hypot(p.1 - old.1) < 2.0 => {}
+            (Some(p), _) => self.stirred = Some((Instant::now(), p)),
+        }
+        let on_bar = at.is_some_and(|(x, y)| self.bar_rect().contains(x, y));
+        let out = showing
+            && self.fly.is_none()
+            && !self.peeking
+            && (on_bar
+                || self.press.is_some()
+                || self.stirred.is_some_and(|(t, _)| t.elapsed() < LINGER)
+                || self.bar_is_needed(rt));
+        self.bar.set_target(f32::from(out));
+        if !showing || self.fly.is_some() {
+            self.bar.snap(0.0);
+        }
+    }
+
+    /// The corner marks that resize the picture: whether each is on the right.
+    pub fn edges(&self) -> impl Iterator<Item = bool> {
+        let (wx, _) = self.place.spot.walls();
+        [(wx >= 0.0).then_some(false), (wx <= 0.0).then_some(true)].into_iter().flatten()
+    }
+
+    /// A corner mark is the part of the first box outside the second, which has rounded corners.
+    pub fn edge(&self, rt: &IslandRuntime, right: bool) -> (Rect, Rect, f32) {
+        let (r, round) = (self.rest, rt.motion.corner_radius.value + EDGE);
+        let below = self.place.spot.walls().1 <= 0.0;
+        let (x, y) = (if right { r.x + r.w - round } else { r.x }, if below { r.y + r.h - round } else { r.y });
+        (Rect::new(x, y, round, round), r, round)
+    }
+
+    fn on_edge(&self, rt: &IslandRuntime, right: bool, x: f32, y: f32) -> bool {
+        let (outer, inner, rad) = self.edge(rt, right);
+        // Distance to the inner box pulled in by its corner radius
+        let far = |v: f32, start: f32, len: f32| (start + rad - v).max(v - (start + len - rad)).max(0.0);
+        outer.contains(x, y) && far(x, inner.x, inner.w).hypot(far(y, inner.y, inner.h)) > rad
+    }
+
     /// Whether a point is on the island, its bubble, or the strip that brings it back.
     pub fn covers(&self, rt: &IslandRuntime, x: f32, y: f32) -> bool {
         if rt.pose == IslandPose::Tucked {
@@ -775,6 +869,10 @@ impl IslandUi {
         let (wx, wy) = spot.walls();
         if rt.pose == IslandPose::Expanded {
             let bottom = wy <= 0.0;
+            if rt.showing() {
+                let right = self.edges().find(|&right| self.on_edge(rt, right, x, y))?;
+                return Some(Grip::Panel(right == bottom));
+            }
             let in_y = if bottom { y > r.y + r.h - 16.0 } else { y < r.y + 16.0 };
             let right = wx <= 0.0 && x > r.x + r.w - 16.0;
             let left = wx >= 0.0 && x < r.x + 16.0;
@@ -797,6 +895,7 @@ impl IslandUi {
             Grip::Down if corner => rt.settings.arms.1,
             Grip::Along => self.flat_len(rt),
             Grip::Down => rt.settings.side_len,
+            Grip::Panel(_) if rt.showing() => self.picture_size(rt).0,
             Grip::Panel(_) => rt.settings.panel_zoom,
         }
     }
@@ -825,6 +924,14 @@ impl IslandUi {
                 rt.settings.compact_len = if (len - natural).abs() < 8.0 { 0.0 } else { len };
             }
             Grip::Down => s.side_len = (start + dy).clamp(MIN_LEN, MAX_SIDE),
+            Grip::Panel(_) if rt.showing() => {
+                let aspect = rt.screen.aspect.clamp(0.5, 3.2);
+                rt.settings.screen_w = (start + (dx + dy * aspect) * 0.5).clamp(SCREEN_W.0, SCREEN_W.1.min(SCREEN_MAX_H * aspect));
+                // The edge stays under the pointer
+                let (w, h) = self.picture_size(rt);
+                rt.motion.width.snap(w);
+                rt.motion.height.snap(h);
+            }
             Grip::Panel(_) => {
                 let (w, h) = self.expanded_size(rt);
                 let grow = (dx / w + dy / h) * 0.5;
@@ -837,16 +944,6 @@ impl IslandUi {
     pub fn row_at(&self, y: f32) -> Option<(u64, IslandAction)> {
         let y = y / self.zoom;
         self.row_spans.iter().find(|r| y >= r.1 && y < r.2).map(|r| (r.0, r.3.clone()))
-    }
-
-    /// The panel is fully open, and neither it nor its section is moving.
-    pub fn panel_is_open(&self, rt: &IslandRuntime) -> bool {
-        rt.pose == IslandPose::Expanded
-            && self.expand_alpha.value > 0.97
-            && rt.motion.width.is_settled()
-            && rt.motion.height.is_settled()
-            && !self.tab_switch.is_active()
-            && self.place.dock.is_none()
     }
 
     /// Padding inside a slider's click area, in px.
@@ -912,7 +1009,9 @@ impl IslandUi {
                 self.draw_compact(c, rt, &pal, glow, rest, ca);
             }
         }
-        if exp > 0.08 {
+        if exp > 0.08 && rt.showing() {
+            self.draw_screen(c, rt, &pal, ((exp - 0.08) / 0.4).clamp(0.0, 1.0) * op);
+        } else if exp > 0.08 {
             // From a corner the panel's contents wait until the L has filled out
             let room = if self.place.spot.is_corner() { ((rt.motion.fill.value - 0.55) / 0.45).clamp(0.0, 1.0) } else { 1.0 };
             // Pulled out of the open panel, it carries only its marks
@@ -929,9 +1028,6 @@ impl IslandUi {
                 self.cursor_css = cursor;
                 for h in &mut self.hits[first..] {
                     (h.x, h.y, h.w, h.h) = (h.x * z, h.y * z, h.w * z, h.h * z);
-                }
-                if let Some(b) = &mut self.screen_body {
-                    *b = Rect::new(b.x * z, b.y * z, b.w * z, b.h * z);
                 }
             }
         }
@@ -969,6 +1065,9 @@ impl IslandUi {
         let Some(grip) = held.or(self.grip) else { return };
         let col = pal.accent.with_alpha(op);
         let r = self.rest;
+        if rt.showing() && rt.pose == IslandPose::Expanded {
+            return;
+        }
         let (wx, wy) = self.place.spot.walls();
         let (thick, ..) = compact_look(rt.settings.shape);
         let (cx, cy) = self.cursor_css;
@@ -988,19 +1087,25 @@ impl IslandUi {
             }
             Grip::Panel(_) => {
                 let right = if wx == 0.0 { cx > r.x + r.w * 0.5 } else { wx < 0.0 };
-                let bottom = wy <= 0.0;
-                let rad = (rt.motion.corner_radius.value - 5.0).max(4.0);
-                let x = if right { r.x + r.w - 5.0 - rad } else { r.x + 5.0 + rad };
-                let y = if bottom { r.y + r.h - 5.0 - rad } else { r.y + 5.0 + rad };
-                let start = match (right, bottom) {
-                    (true, true) => 15.0,
-                    (false, true) => 105.0,
-                    (false, false) => 195.0,
-                    (true, false) => 285.0,
-                };
-                c.draw_arc(x, y, rad, start, 60.0, 2.5, col);
+                self.draw_corner(c, rt, right, 60.0, col);
             }
         }
+    }
+
+    /// The mark in a free corner of the open island, which resizes it.
+    pub fn draw_corner(&self, c: &mut Canvas<'_>, rt: &IslandRuntime, right: bool, sweep: f32, col: Color) {
+        let r = self.rest;
+        let bottom = self.place.spot.walls().1 <= 0.0;
+        let rad = (rt.motion.corner_radius.value - 5.0).max(4.0);
+        let x = if right { r.x + r.w - 5.0 - rad } else { r.x + 5.0 + rad };
+        let y = if bottom { r.y + r.h - 5.0 - rad } else { r.y + 5.0 + rad };
+        let mid = match (right, bottom) {
+            (true, true) => 45.0,
+            (false, true) => 135.0,
+            (false, false) => 225.0,
+            (true, false) => 315.0,
+        };
+        c.draw_arc(x, y, rad, mid - sweep * 0.5, sweep, 2.5, col);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1340,7 +1445,6 @@ impl IslandUi {
             WidgetTab::Plugins => self.draw_tab_plugins(c, rt, pal, glow, x, y, w, h, a),
             WidgetTab::Clock => self.draw_tab_clock(c, rt, pal, glow, x, y, w, h, a),
             WidgetTab::Tandem => self.draw_tab_tandem(c, rt, pal, glow, x, y, w, h, a),
-            WidgetTab::Screen => self.draw_tab_screen(c, rt, pal, glow, x, y, w, h, a),
         }
     }
 

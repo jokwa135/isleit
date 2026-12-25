@@ -1,5 +1,5 @@
 //! Everything the pointer can do with the island besides plain clicks: carry it, resize it, swipe, and drag
-//! things in and out. Also runs what the assistant and screen sections ask for.
+//! things in and out. Also runs the assistant and the live picture.
 
 use std::time::Instant;
 
@@ -47,7 +47,8 @@ pub fn press(app: &mut AppState, px: (i32, i32), at: (f32, f32)) {
         PressKind::Carry
     } else {
         match ui.hit_test(at.0, at.1).map(|h| h.action) {
-            Some(IslandAction::ExpandOrCollapse) => PressKind::Carry,
+            Some(IslandAction::ExpandOrCollapse | IslandAction::ScreenHandle) => PressKind::Carry,
+            _ if app.rt.showing() => PressKind::Page,
             _ => match ui.row_at(at.1) {
                 Some((key, _)) => PressKind::Row(key),
                 None => PressKind::Page,
@@ -75,7 +76,9 @@ pub fn drag(app: &mut AppState, px: (i32, i32), at: (f32, f32)) {
                     return;
                 }
                 let width = length(app);
-                if app.rt.pose == IslandPose::Expanded {
+                if app.rt.showing() {
+                    app.island_ui.start_flight(px);
+                } else if app.rt.pose == IslandPose::Expanded {
                     app.rt.pose = IslandPose::Compact;
                     app.island_ui.stop_typing();
                 }
@@ -150,6 +153,9 @@ pub fn cancel(app: &mut AppState) {
 
 /// Changes section when the panel is pushed along the way its sections move.
 fn swipe_page(app: &mut AppState, dx: f32, dy: f32) {
+    if app.rt.showing() {
+        return;
+    }
     let vertical = app.rt.settings.nav_style == NavStyle::Dots;
     let d = if dx.abs() > dy.abs() { dx } else if vertical { dy } else { 0.0 };
     if d.abs() < SWIPE_PAGE {
@@ -302,13 +308,6 @@ pub fn submit(app: &mut AppState) {
             // Stay in the field for the next message
             app.island_ui.draft.clear();
         }
-        Field::Link => match page_address(&text) {
-            Some(url) => {
-                app.island_ui.stop_typing();
-                watch_page(app, url);
-            }
-            None => app.island_ui.set_feedback("Not a link"),
-        },
     }
 }
 
@@ -334,18 +333,49 @@ pub fn watch_page(app: &mut AppState, url: String) {
 }
 
 pub fn watch_window(app: &mut AppState, hwnd: isize) {
-    let title = app.rt.screen.windows.iter().find(|w| w.hwnd == hwnd).map(|w| w.title.clone()).unwrap_or_default();
+    let title = hi_win::windows::list_open().into_iter().find(|w| w.hwnd == hwnd).map(|w| w.title).unwrap_or_default();
     let ok = host(app).is_some_and(|h| h.show_window(hwnd));
     start_screen(app, ok, Source::Window { hwnd, title });
 }
 
+/// Turns the island into a screen.
 fn start_screen(app: &mut AppState, ok: bool, source: Source) {
-    open_tab(app, WidgetTab::Screen);
-    if ok {
-        app.rt.screen.aspect = app.host.as_ref().and_then(ScreenHost::aspect).unwrap_or(16.0 / 9.0);
-        app.rt.screen.source = Some(source);
+    if !ok {
+        close_screen(app);
+        toast(app, "Can't show it", "");
+        return;
+    }
+    app.rt.screen.aspect = app.host.as_ref().and_then(ScreenHost::aspect).unwrap_or(16.0 / 9.0);
+    app.rt.screen.source = Some(source);
+    app.rt.screen.address = None;
+    app.island_ui.stop_typing();
+    app.island_ui.fly = None;
+    show_screen(app);
+}
+
+/// Brings the picture back after the user looked at the island's sections.
+pub fn show_screen(app: &mut AppState) {
+    app.rt.screen.aside = false;
+    app.rt.pose = IslandPose::Expanded;
+    app.island_ui.manually_hidden = false;
+    app.island_ui.hidden_at = None;
+    app.island_ui.unhovered_at = None;
+    app.island_ui.last_active_at = Instant::now();
+    hi_glass::island_win::set_visible(app.island_hwnd, true);
+    app.dirty_island = true;
+}
+
+/// Opens the island, or closes it. A picture that plays comes first when it opens.
+pub fn toggle(app: &mut AppState) {
+    if app.rt.showing() {
+        app.rt.screen.aside = true;
+        app.rt.pose = IslandPose::Compact;
+    } else if app.rt.pose == IslandPose::Expanded {
+        app.rt.pose = IslandPose::Compact;
+    } else if app.rt.screen.source.is_some() {
+        show_screen(app);
     } else {
-        app.island_ui.set_feedback("Can't show it");
+        app.rt.pose = IslandPose::Expanded;
     }
 }
 
@@ -353,9 +383,33 @@ pub fn close_screen(app: &mut AppState) {
     if let Some(h) = &mut app.host {
         h.clear();
     }
+    if app.rt.showing() {
+        app.rt.pose = IslandPose::Compact;
+        app.island_ui.last_active_at = Instant::now();
+    }
+    app.island_ui.fly = None;
     app.rt.screen.source = None;
     app.rt.screen.address = None;
-    app.island_ui.screen_body = None;
+    app.rt.screen.aside = false;
+    app.dirty_island = true;
+}
+
+/// Asks for a video file and shows it.
+pub fn pick_video(app: &AppState) {
+    let (tx, owner) = (app.rt.bg_tx.clone(), app.island_hwnd);
+    std::thread::spawn(move || {
+        if let Some(p) = hi_win::system::pick_video(owner) {
+            let _ = tx.send(BgUpdate::Watch(p.to_string_lossy().into_owned()));
+        }
+    });
+}
+
+/// The copied text, if it is a link that can be shown.
+pub fn copied_link() -> Option<String> {
+    match hi_win::clipboard::read_clipboard() {
+        Some(hi_win::clipboard::ClipboardPayload::Text(t)) => page_address(&t).filter(|u| u.starts_with("http")),
+        _ => None,
+    }
 }
 
 /// The assistant and screen buttons.
@@ -402,15 +456,6 @@ pub fn act(app: &mut AppState, action: IslandAction) {
         IslandAction::AssistNextAgent => app.rt.assist.target = (app.rt.assist.target + 1) % AGENTS.len(),
         IslandAction::Type(field) => type_in(app, field),
         IslandAction::Submit => submit(app),
-        IslandAction::ScreenShow(hwnd) => watch_window(app, hwnd),
-        IslandAction::ScreenPickFile => {
-            let (tx, owner) = (app.rt.bg_tx.clone(), app.island_hwnd);
-            std::thread::spawn(move || {
-                if let Some(p) = hi_win::system::pick_video(owner) {
-                    let _ = tx.send(BgUpdate::Watch(p.to_string_lossy().into_owned()));
-                }
-            });
-        }
         IslandAction::ScreenOpen => match app.rt.screen.source.clone() {
             Some(Source::Window { hwnd, .. }) => hi_win::windows::bring_forward(hwnd),
             Some(Source::Page { url, .. }) => {
@@ -420,27 +465,14 @@ pub fn act(app: &mut AppState, action: IslandAction) {
             None => {}
         },
         IslandAction::ScreenClose => close_screen(app),
-        IslandAction::ScreenGo(url) => watch_page(app, url),
-        IslandAction::ScreenList => {
-            app.rt.screen.show_windows = !app.rt.screen.show_windows;
-            app.island_ui.list_scroll = 0;
-        }
         IslandAction::ScreenBack => {
             if let Some(h) = &app.host {
                 h.go_back();
             }
         }
-        IslandAction::ScreenPin => {
-            let Some(url) = app.rt.screen.address.clone() else { return };
-            let sites = &mut app.rt.settings.screen_sites;
-            if let Some(i) = sites.iter().position(|s| *s == url) {
-                sites.remove(i);
-                app.island_ui.set_feedback("Unpinned");
-            } else {
-                sites.push(url);
-                app.island_ui.set_feedback("Pinned");
-            }
-            save(app);
+        IslandAction::ScreenAside => {
+            let tab = app.rt.active_tab;
+            open_tab(app, tab);
         }
         _ => {}
     }

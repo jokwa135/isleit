@@ -219,6 +219,7 @@ pub const MAX_LEN: f32 = 380.0;
 pub const MAX_SIDE: f32 = 190.0;
 /// Smallest and largest size of the open panel.
 pub const PANEL_ZOOM: (f32, f32) = (0.8, 1.5);
+pub const SCREEN_W: (f32, f32) = (280.0, 680.0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -253,10 +254,10 @@ pub struct Settings {
     pub tandem_exe: String,
     /// Leaves a thin strip at the edge when the island hides.
     pub peek_strip: bool,
-    /// Folder for the Screen section's web cache and sign-ins; empty keeps it with the other data.
+    /// Folder for the screen's web cache and sign-ins; empty keeps it with the other data.
     pub web_cache_dir: String,
-    /// Pages pinned to the Screen section's home.
-    pub screen_sites: Vec<String>,
+    /// Width of the picture while the island is a screen.
+    pub screen_w: f32,
 
     pub auto_hide: bool,
     pub tuck_in_fullscreen: bool,
@@ -363,7 +364,7 @@ impl Default for Settings {
             tandem_exe: String::new(),
             peek_strip: true,
             web_cache_dir: String::new(),
-            screen_sites: Vec::new(),
+            screen_w: 480.0,
 
             auto_hide: false,
             tuck_in_fullscreen: true,
@@ -778,12 +779,11 @@ impl Settings {
             s.widgets_migrated = true;
         }
         // Sections added later start out on
-        for key in ["tandem", "screen"] {
-            if !s.known_widgets.iter().any(|w| w == key) {
-                s.known_widgets.push(key.into());
-                if !s.enabled_widgets.is_empty() && !s.is_widget_enabled(key) {
-                    s.enabled_widgets.push(key.into());
-                }
+        let key = "tandem";
+        if !s.known_widgets.iter().any(|w| w == key) {
+            s.known_widgets.push(key.into());
+            if !s.enabled_widgets.is_empty() && !s.is_widget_enabled(key) {
+                s.enabled_widgets.push(key.into());
             }
         }
         // A hand-edited size must not leave the island too small to grab or larger than its window
@@ -791,6 +791,7 @@ impl Settings {
         s.compact_len = if s.compact_len > 0.0 { len(s.compact_len, MAX_LEN, 0.0) } else { 0.0 };
         s.side_len = len(s.side_len, MAX_SIDE, SIDE_LEN);
         s.arms = (len(s.arms.0, MAX_SIDE, ARMS.0), len(s.arms.1, MAX_SIDE, ARMS.1));
+        s.screen_w = if s.screen_w.is_finite() { s.screen_w.clamp(SCREEN_W.0, SCREEN_W.1) } else { 480.0 };
         s.panel_zoom = if s.panel_zoom.is_finite() { s.panel_zoom.clamp(PANEL_ZOOM.0, PANEL_ZOOM.1) } else { 1.0 };
         if s.sync_rustyfiles_glass {
             s.sync_rustyfiles_glass_values(true, system_dark);

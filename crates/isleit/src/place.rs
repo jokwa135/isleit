@@ -149,6 +149,20 @@ impl Place {
         Rect::new(along(wx, a.x, a.w, w), along(wy, a.y, a.h, h), w, h)
     }
 
+    /// Where a box of the given size will rest once the island lands, in physical pixels.
+    pub fn landing(&self, s: &Settings, w: f32, h: f32) -> (f32, f32) {
+        let (screen, spot) = self.dock.as_ref().map_or((self.screen, self.spot), |d| (d.place.screen, d.place.spot));
+        let Some(m) = self.screens.get(screen) else { return (0.0, 0.0) };
+        let (_, gap, ..) = compact_look(s.shape);
+        let (wx, wy) = spot.walls();
+        let along = |wall: f32, start: i32, len: i32, size: f32| match wall {
+            v if v < 0.0 => start as f32 + gap * m.scale,
+            v if v > 0.0 => (start + len) as f32 - (gap + size) * m.scale,
+            _ => start as f32 + (len as f32 - size * m.scale) * 0.5,
+        };
+        (along(wx, m.rect.0, m.rect.2, w), along(wy, m.rect.1, m.rect.3, h))
+    }
+
     /// Strip along the edge that brings a hidden island back.
     pub fn wakes(&self, x: f32, y: f32) -> bool {
         const DEEP: f32 = 16.0;
@@ -310,6 +324,8 @@ mod tests {
                 if wy < 0.0 { assert!((t - m.rect.1 as f32 - gap).abs() < 1.0) }
                 if wy > 0.0 { assert!(((m.rect.1 + m.rect.3) as f32 - b - gap).abs() < 1.0) }
                 // The largest panel and its shadow fit in the window
+                let at = p.landing(&s, 100.0, 60.0);
+                assert!((at.0 - (p.rest_rect(100.0, 60.0, compact_look(s.shape).1).x * m.scale + p.origin.0 as f32)).abs() < 1.0);
                 let big = p.rest_rect(684.0, 460.0, 10.0);
                 assert!(big.x > 24.0 && big.y > 24.0 && big.x + big.w < WINDOW_W - 24.0 && big.y + big.h < WINDOW_H - 24.0, "{spot:?} {big:?}");
             }

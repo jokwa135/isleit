@@ -72,7 +72,7 @@ Read `%LOCALAPPDATA%\ISLEit\rpc.json` (`{"port": ..., "token": "...", "pid": ...
 | `isleit.move` | `spot`: `top`, `bottom`, `left`, `right`, `top_left`, `top_right`, `bottom_left` or `bottom_right` |
 | `isleit.setTheme` | `theme`: `solid`, `wallpaper`, `outline`, `paper`, `retro` or `glass` |
 | `isleit.setVolumeStyle` | `style`: `tube`, `wave`, `bars`, `pulse` or `ripple` |
-| `isleit.watch` | `url`: a web link or the path of a video file, played in the Screen section |
+| `isleit.watch` | `url`: a web link or the path of a video file, which turns the island into a screen |
 
 ### Register Plugin (`isleit.registerPlugin`)
 ```json

@@ -31,12 +31,14 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hi_core::dock::Rect;
 use hi_core::ipc::{self, IpcCommand, LivePluginCard};
 use hi_core::physics::IslandPose;
 use hi_core::settings::{PluginEntry, Settings, Theme, default_data_dir};
 use hi_glass::gpu::{GpuRenderer, WindowSurface};
 use hi_glass::{GlassOptions, LookParams, Shadow, island_win};
 use hi_win::tray::{IslandMenuAction, TrayAction};
+use hi_win::windows::{Frame, Hole, Shape};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -104,7 +106,6 @@ struct AppState {
     allow_capture: bool,
     /// The click being handled came from a real device, not from another program.
     real_click: bool,
-    last_window_scan: Instant,
     zipping: bool,
     inbox_open: bool,
     quit: bool,
@@ -610,16 +611,13 @@ unsafe extern "system" fn island_wnd_proc(
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
-            let expanded = with_app(|app| app.rt.pose == IslandPose::Expanded).unwrap_or(false);
-            if let Some(act) = hi_win::tray::show_island_context_menu(hwnd.0 as isize, expanded) {
+            let (expanded, on) = with_app(|app| (app.rt.pose == IslandPose::Expanded, app.rt.screen.source.is_some())).unwrap_or_default();
+            let link = gestures::copied_link();
+            if let Some(act) = hi_win::tray::show_island_context_menu(hwnd.0 as isize, expanded, on, link.is_some()) {
                 with_app(|app| {
                     match act {
                         IslandMenuAction::ToggleExpand => {
-                            app.rt.pose = if app.rt.pose == IslandPose::Expanded {
-                                IslandPose::Compact
-                            } else {
-                                IslandPose::Expanded
-                            };
+                            gestures::toggle(app);
                             app.island_ui.last_active_at = Instant::now();
                             app.island_ui.unhovered_at = None;
                         }
@@ -630,6 +628,14 @@ unsafe extern "system" fn island_wnd_proc(
                             island_win::set_visible(app.island_hwnd, false);
                             app.dirty_settings = true;
                         }
+                        IslandMenuAction::ShowLink => {
+                            if let Some(url) = link {
+                                gestures::watch_page(app, url);
+                            }
+                        }
+                        IslandMenuAction::ShowFile => gestures::pick_video(app),
+                        IslandMenuAction::ShowWindow(h) => gestures::watch_window(app, h),
+                        IslandMenuAction::StopShowing => gestures::close_screen(app),
                         IslandMenuAction::OpenSettings => open_settings_window(app),
                         IslandMenuAction::Quit => app.quit = true,
                     }
@@ -650,7 +656,7 @@ unsafe extern "system" fn island_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) as i16) as i32;
             with_app(|app| {
-                if app.rt.pose == IslandPose::Expanded {
+                if app.rt.pose == IslandPose::Expanded && !app.rt.showing() {
                     let (px, _, pw, _) = app.island_ui.pill_rect;
                     let on_dot_rail = app.rt.settings.nav_style == hi_core::settings::NavStyle::Dots
                         && app.island_ui.cursor_css.0 >= px + pw - 36.0;
@@ -858,7 +864,6 @@ fn draft_limit(field: Field) -> usize {
     match field {
         Field::Note => 400,
         Field::Ask => 4000,
-        Field::Link => 2000,
     }
 }
 
@@ -870,6 +875,7 @@ fn open_tab(app: &mut AppState, tab: WidgetTab) {
     app.island_ui.unhovered_at = None;
     island_win::set_visible(app.island_hwnd, true);
     app.island_ui.switch_tab(&mut app.rt, tab, 1.0);
+    app.rt.screen.aside = true;
     app.rt.pose = IslandPose::Expanded;
     app.dirty_island = true;
 }
@@ -929,10 +935,7 @@ fn apply_island_slider(app: &mut AppState, kind: SliderKind, v: f32) {
 fn handle_island_action(app: &mut AppState, act: IslandAction) {
     match act {
         IslandAction::ExpandOrCollapse => {
-            app.rt.pose = match app.rt.pose {
-                IslandPose::Expanded => IslandPose::Compact,
-                _ => IslandPose::Expanded,
-            };
+            gestures::toggle(app);
             app.island_ui.last_active_at = Instant::now();
             app.island_ui.unhovered_at = None;
         }
@@ -944,6 +947,7 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
             }
             if let Some(tab) = target_tab {
                 app.island_ui.switch_tab(&mut app.rt, tab, 1.0);
+                app.rt.screen.aside = true;
             }
             app.rt.pose = IslandPose::Expanded;
             app.island_ui.last_active_at = Instant::now();
@@ -1300,10 +1304,7 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
                 app.rt.pose = IslandPose::Compact;
                 app.dirty_settings = true;
             } else {
-                app.rt.pose = match app.rt.pose {
-                    IslandPose::Expanded => IslandPose::Compact,
-                    _ => IslandPose::Expanded,
-                };
+                gestures::toggle(app);
             }
         }
         IpcCommand::Expand => {
@@ -1572,21 +1573,12 @@ fn create_windows(origin: (i32, i32), island_scale: f32) -> (isize, isize) {
     }
 }
 
-/// Keeps the live picture in place over the open Screen section, and hides it everywhere else.
+/// Keeps the live picture in the island's shape, and hides it while the island shows something else.
 fn step_screen(app: &mut AppState) {
-    let on_page = app.rt.pose == IslandPose::Expanded && app.rt.active_tab == WidgetTab::Screen;
-    if on_page && app.rt.screen.source.is_none() && app.last_window_scan.elapsed() >= Duration::from_secs(1) {
-        app.last_window_scan = Instant::now();
-        let list = hi_win::windows::list_open();
-        if app.rt.screen.windows != list {
-            app.rt.screen.windows = list;
-            app.dirty_island = true;
-        }
-    }
     let Some(host) = &mut app.host else { return };
     if host.is_gone() {
         gestures::close_screen(app);
-        app.island_ui.set_feedback("It closed");
+        gestures::toast(app, "It closed", "");
         return;
     }
     if let Some(a) = host.aspect()
@@ -1601,6 +1593,7 @@ fn step_screen(app: &mut AppState) {
         *shown = title;
         app.dirty_island = true;
     }
+    app.rt.screen.loading = host.is_loading();
     let address = host.address();
     if app.rt.screen.address != address {
         app.rt.screen.address = address;
@@ -1609,16 +1602,63 @@ fn step_screen(app: &mut AppState) {
     // The player's own full screen button fills the island's screen
     if host.is_full() && app.rt.screen.source.is_some() {
         let r = app.island_ui.place.screens.get(app.island_ui.place.screen).map(|s| s.rect);
-        host.place(r.map(|(x, y, w, h)| (x, y, w, h, 0)));
+        host.place(r.map(|(x, y, w, h)| Frame { at: (x, y, w, h), shape: Shape::Round((x, y, w, h, 0)), holes: Vec::new(), inset: (0, 0, 0, 0) }));
         return;
     }
-    let ready = on_page && !app.island_ui.peeking && app.island_ui.panel_is_open(&app.rt);
-    let at = app.island_ui.screen_body.filter(|_| ready && app.rt.screen.source.is_some()).map(|b| {
-        let (k, o) = (app.island_ui.place.scale(), app.island_ui.place.origin);
-        let px = |v: f32, o: i32| (v * k).round() as i32 + o;
-        (px(b.x, o.0), px(b.y, o.1), (b.w * k).round() as i32, (b.h * k).round() as i32, (6.0 * k) as i32)
-    });
-    host.place(at);
+    let shown = app.rt.showing() && app.rt.pose == IslandPose::Expanded && !app.island_ui.peeking;
+    if shown && app.island_ui.is_settled(&app.rt) {
+        // Starting the browser takes a moment, which must not interrupt the opening
+        host.start();
+    }
+    host.place(shown.then(|| picture_frame(&app.island_ui, &app.rt)));
+}
+
+/// The picture has its final size from the start; the island's edge uncovers it as the island opens.
+fn picture_frame(ui: &IslandUi, rt: &IslandRuntime) -> Frame {
+    let (k, o) = (ui.place.scale(), ui.place.origin);
+    let to = |x: f32, y: f32| ((x * k).round() as i32 + o.0, (y * k).round() as i32 + o.1);
+    let round = |r: Rect, rad: f32| {
+        let ((x, y), (x2, y2)) = (to(r.x, r.y), to(r.x + r.w, r.y + r.h));
+        (x, y, x2 - x, y2 - y, (rad * k).round() as i32)
+    };
+    let (w, h) = ui.picture_size(rt);
+    let rad = rt.motion.corner_radius.value;
+    if let Some((x, y)) = ui.fly {
+        let at = (x.round() as i32, y.round() as i32, (w * k).round() as i32, (h * k).round() as i32);
+        let clear = (rad * 0.3 * k) as i32;
+        return Frame { at, shape: Shape::Round((at.0, at.1, at.2, at.3, (rad * k) as i32)), holes: Vec::new(), inset: (clear, clear, clear, clear) };
+    }
+    let full = round(ui.place.rest_rect(w, h, rt.motion.gap.value), rad);
+    // The island's own smooth edge stays around the picture's hard one
+    let rim = 1.0 / k;
+    let r = ui.rest;
+    let shape = match &ui.outline {
+        Some(edge) => Shape::Poly(edge.iter().map(|p| to(p[0], p[1])).collect()),
+        None => {
+            // Flush with an edge of the screen, its corners there are square
+            let (wx, wy) = ui.place.spot.walls();
+            let past = rad * 2.0 * rt.motion.notch_factor.value.clamp(0.0, 1.0);
+            let out = |wall: bool| if wall { past } else { 0.0 } - rim;
+            let (l, t, rt, b) = (out(wx < 0.0), out(wy < 0.0), out(wx > 0.0), out(wy > 0.0));
+            Shape::Round(round(Rect::new(r.x - l, r.y - t, r.w + l + rt, r.h + t + b), rad - rim))
+        }
+    };
+    let mut holes = Vec::new();
+    if ui.bar.value > 0.02 {
+        let b = ui.bar_rect();
+        holes.push(Hole::Round(round(b, b.h * 0.5)));
+        for right in ui.edges() {
+            let (outer, inner, r) = ui.edge(rt, right);
+            holes.push(Hole::Corner(round(outer, 0.0), round(inner, r)));
+        }
+    }
+    let out = ui.bar.value.clamp(0.0, 1.0);
+    let clear = rad * 0.3 + 8.0 * out;
+    let top = clear.max(ui.bar_rect().y + ui.bar_rect().h + 6.0 - r.y);
+    // A mirrored window grows with the island instead of being uncovered by it
+    let ((l, t), (rt, b)) = (to(r.x + clear, r.y + top), to(r.x + r.w - clear, r.y + r.h - clear));
+    let inset = (l - full.0, t - full.1, full.0 + full.2 - rt, full.1 + full.3 - b);
+    Frame { at: (full.0, full.1, full.2, full.3), shape, holes, inset }
 }
 
 fn instance_name(data_dir: &std::path::Path) -> String {
@@ -1896,7 +1936,6 @@ fn main() {
             tandem_on,
             allow_capture,
             real_click: false,
-            last_window_scan: Instant::now() - Duration::from_secs(5),
             zipping: false,
             inbox_open: false,
             quit: false,
@@ -2355,7 +2394,7 @@ fn main() {
             // Collapse Expanded -> Compact when clicking outside the island (even if Settings is open) or pressing Esc
             let clicked_outside = btn_edge || (btn_down && !app.prev_lbutton_down);
             // A live picture stays open while the user works elsewhere
-            let watching = app.rt.screen.source.is_some() && app.rt.active_tab == WidgetTab::Screen;
+            let watching = app.rt.showing();
             if app.rt.pose == IslandPose::Expanded
                 && !watching
                 && app.island_ui.typing.is_none()
@@ -2409,6 +2448,12 @@ fn main() {
                 app.dirty_island = true;
             }
             app.inbox_open = inbox_open;
+
+            // While it is a screen the island has no small form; it is the picture
+            if app.rt.showing() && app.rt.pose == IslandPose::Compact && app.rt.drop.is_none() {
+                app.rt.pose = IslandPose::Expanded;
+                app.dirty_island = true;
+            }
 
             let dt = app.last_frame.elapsed().as_secs_f32();
             app.last_frame = Instant::now();

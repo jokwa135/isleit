@@ -1,4 +1,4 @@
-//! The assistant and screen sections, and the tray that opens when something is dropped on the island.
+//! The assistant section, the controls over the live picture, and the tray that opens when something is dropped on the island.
 
 use std::path::PathBuf;
 
@@ -7,20 +7,21 @@ use hi_glass::canvas::{Canvas, Color, FontWeight, TextAlign};
 
 use crate::compact::Glow;
 use crate::components::{
-    draw_circle_glass_btn, draw_divider, draw_glass_card, draw_input_field, draw_row_hover, draw_status_led, icons,
+    draw_divider, draw_glass_card, draw_input_field, draw_row_hover, icons,
 };
 use crate::island_ui::{HitTarget, IslandAction, IslandUi};
-use crate::screen::{APPS, site_name};
 use crate::state::IslandRuntime;
 use crate::tandem::{AGENTS, Voice};
 use crate::theme::Palette;
+
+/// Height of the controls over the live picture.
+const BAR_H: f32 = 32.0;
 
 /// Text field that has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Note,
     Ask,
-    Link,
 }
 
 /// What is being dropped.
@@ -271,106 +272,72 @@ impl IslandUi {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_tab_screen(&mut self, c: &mut Canvas<'_>, rt: &IslandRuntime, pal: &Palette, glow: Glow, x: f32, y: f32, w: f32, h: f32, a: f32) {
-        let big = pal.big_text.with_alpha(pal.big_text.a * a);
-        let small = pal.small_text.with_alpha(pal.small_text.a * a);
-        if let Some(source) = &rt.screen.source {
-            draw_status_led(c, x + 6.0, y + 9.0, 3.4, pal.accent.with_alpha(a));
-            let mut buttons = vec![(icons::UPLOAD, IslandAction::ScreenOpen), (icons::X, IslandAction::ScreenClose)];
-            if let Some(at) = &rt.screen.address {
-                let pinned = rt.settings.screen_sites.contains(at);
-                buttons.insert(0, (if pinned { icons::PIN_OFF } else { icons::PIN }, IslandAction::ScreenPin));
-                buttons.insert(0, (icons::CHEVRON_LEFT, IslandAction::ScreenBack));
-            }
-            c.draw_text_font(&pal.ui_font, source.title(), x + 18.0, y - 1.0, w - 30.0 - buttons.len() as f32 * 30.0, 20.0, 12.5, FontWeight::SemiBold, big, TextAlign::Left);
-            let first = x + w + 6.0 - buttons.len() as f32 * 30.0;
-            for (i, (icon, action)) in buttons.into_iter().enumerate() {
-                let bx = first + i as f32 * 30.0;
-                let hov = self.is_hovered(bx, y - 3.0, 24.0, 24.0);
-                if hov {
-                    draw_circle_glass_btn(c, bx, y - 3.0, 24.0, true, pal, a);
-                }
-                icons::draw(c, icon, bx + 6.0, y + 3.0, 12.0, if hov { big } else { small });
-                self.hits.push(HitTarget { x: bx - 2.0, y: y - 5.0, w: 28.0, h: 28.0, action, slider: None });
-            }
-            // The live picture is a window of its own, laid exactly over this area
-            let body = Rect::new(x, y + 26.0, w, (h - 26.0).max(20.0));
-            c.fill_round_rect(body.x, body.y, body.w, body.h, 4.0, Color::rgba(0.0, 0.0, 0.0, a));
-            self.screen_body = Some(body);
-            return;
+    /// What the controls say: something that wants attention, or what is on.
+    fn bar_says(&self, rt: &IslandRuntime) -> Option<(String, IslandAction)> {
+        if let Some(a) = rt.assist.approvals.first() {
+            return Some((format!("{} asks for your OK", a.agent), IslandAction::AssistReview));
         }
-
-        c.draw_glow_text_font(&pal.display_font, "Screen", x, y, 120.0, 22.0, 15.0, FontWeight::Bold, big, glow, TextAlign::Left);
-        self.draw_pill_btn(c, x + w - 84.0, y, 84.0, 24.0, "Open video", false, pal, a, IslandAction::ScreenPickFile);
-        self.draw_field(c, Field::Link, "Paste or type a link", x, y + 32.0, w, pal, a, IslandAction::Type(Field::Link), IslandAction::Submit);
-        let label = if rt.screen.show_windows { "Apps" } else { "Windows" };
-        self.draw_pill_btn(c, x + w - 164.0, y, 74.0, 24.0, label, false, pal, a, IslandAction::ScreenList);
-        let list_y = y + 72.0;
-        if !rt.screen.show_windows {
-            self.draw_screen_apps(c, rt, pal, x, list_y, w, y + h - list_y, a);
-            return;
+        if let Some((t, _)) = &rt.active_toast {
+            let text = if t.value.is_empty() { t.title.clone() } else { format!("{}: {}", t.title, t.value) };
+            return Some((text, IslandAction::ToastClicked));
         }
-        let rows = ((y + h - list_y) / 27.0).floor().max(1.0) as usize;
-        let wins = &rt.screen.windows;
-        if wins.is_empty() {
-            c.draw_text_font(&pal.ui_font, "No open windows", x, list_y + 14.0, w, 20.0, 12.0, FontWeight::Medium, small, TextAlign::Center);
-            return;
-        }
-        self.list_max_scroll = wins.len().saturating_sub(rows);
-        let skip = self.list_scroll.min(self.list_max_scroll);
-        let row_w = if self.list_max_scroll > 0 { w - 8.0 } else { w };
-        for (i, win) in wins.iter().skip(skip).take(rows).enumerate() {
-            let ry = list_y + i as f32 * 27.0;
-            let hov = self.is_hovered(x, ry, row_w, 25.0);
-            if hov {
-                draw_row_hover(c, x, ry, row_w, 25.0, pal, a);
-            }
-            icons::draw(c, icons::PLAY, x + 8.0, ry + 7.0, 11.0, pal.accent.with_alpha(if hov { 1.0 } else { 0.6 } * a));
-            c.draw_text_font(&pal.ui_font, &win.title, x + 28.0, ry, row_w - 36.0, 25.0, 11.5, FontWeight::Medium, if hov { big } else { small }, TextAlign::Left);
-            self.hits.push(HitTarget { x, y: ry, w: row_w, h: 25.0, action: IslandAction::ScreenShow(win.hwnd), slider: None });
-        }
-        if self.list_max_scroll > 0 {
-            self.draw_list_scrollbar(c, x + w - 4.0, list_y, rows as f32 * 27.0 - 4.0, rows, wins.len(), pal, a);
-        }
+        self.feedback_pill.as_ref().map(|(t, _)| (t.clone(), IslandAction::ScreenHandle))
     }
-}
 
-impl IslandUi {
-    /// The pinned pages, then the built-in apps.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_screen_apps(&mut self, c: &mut Canvas<'_>, rt: &IslandRuntime, pal: &Palette, x: f32, y: f32, w: f32, h: f32, a: f32) {
-        const PER_ROW: usize = 5;
-        const TILE: f32 = 38.0;
-        const ROW: f32 = 62.0;
-        let pinned = rt.settings.screen_sites.iter().map(|u| (site_name(u), u.as_str(), [pal.accent.r, pal.accent.g, pal.accent.b]));
-        let apps: Vec<_> = pinned.chain(APPS.iter().map(|&(n, u, col)| (n.to_string(), u, col))).collect();
-        let (rows, shown) = (apps.len().div_ceil(PER_ROW), ((h / ROW).floor() as usize).max(1));
-        self.list_max_scroll = rows.saturating_sub(shown);
-        let skip = self.list_scroll.min(self.list_max_scroll);
-        let pitch = (w - 8.0) / PER_ROW as f32;
-        for (i, (name, url, rgb)) in apps.iter().skip(skip * PER_ROW).take(shown * PER_ROW).enumerate() {
-            let (tx, ty) = (x + (i % PER_ROW) as f32 * pitch, y + (i / PER_ROW) as f32 * ROW);
-            let hov = self.is_hovered(tx, ty, pitch, ROW - 4.0);
-            // The tile grows a little under the pointer
-            let s = if hov { TILE + 4.0 } else { TILE };
-            let (bx, by) = (tx + (pitch - s) * 0.5, ty + (TILE - s) * 0.5 + 2.0);
-            c.fill_round_rect(bx, by, s, s, s * 0.28, Color::from_rgb_arr(*rgb, a));
-            let white = Color::rgba(1.0, 1.0, 1.0, a);
-            if *url == APPS[0].1 {
-                let (cx, cy, r) = (bx + s * 0.53, by + s * 0.5, s * 0.2);
-                c.fill_polygon(&[(cx - r * 0.8, cy - r), (cx + r, cy), (cx - r * 0.8, cy + r)], white);
-            } else {
-                let letter: String = name.chars().take(1).collect();
-                c.draw_text_font(&pal.display_font, &letter, bx, by, s, s, 17.0, FontWeight::Bold, white, TextAlign::Center);
+    /// The controls stay while something wants attention, and say what is coming while a page loads.
+    pub fn bar_is_needed(&self, rt: &IslandRuntime) -> bool {
+        self.bar_says(rt).is_some() || rt.screen.loading
+    }
+
+    /// Box of the controls. They slide in from the picture's top edge.
+    pub fn bar_rect(&self) -> Rect {
+        let (r, w) = (self.rest, (self.rest.w - 28.0).min(320.0));
+        Rect::new(r.x + (r.w - w) * 0.5, r.y + 9.0 - (1.0 - self.bar.value) * (BAR_H + 12.0), w, BAR_H)
+    }
+
+    /// The island as a screen: black behind the picture, and the controls, which show through a hole in it.
+    pub fn draw_screen(&mut self, c: &mut Canvas<'_>, rt: &IslandRuntime, pal: &Palette, a: f32) {
+        let (px, py, pw, ph) = self.pill_rect;
+        c.fill_round_rect(px, py, pw, ph, 0.0, Color::rgba(0.0, 0.0, 0.0, a));
+        if self.bar.value < 0.02 {
+            return;
+        }
+        let b = self.bar_rect();
+        let white = |v: f32| Color::rgba(1.0, 1.0, 1.0, v * a);
+        for right in self.edges().collect::<Vec<_>>() {
+            let held = self.grip.is_some() && (self.cursor_css.0 > self.rest.x + self.rest.w * 0.5) == right;
+            self.draw_corner(c, rt, right, 38.0, if held { pal.accent.with_alpha(a) } else { white(0.6 * self.bar.value) });
+        }
+        c.fill_round_rect(b.x, b.y, b.w, b.h, b.h * 0.5, Color::rgba(0.085, 0.085, 0.095, a));
+        let is_page = rt.screen.address.is_some();
+        let mut x = b.x + 3.0;
+        let mut right = b.x + b.w - 3.0;
+        let mut button = |ui: &mut Self, x: f32, icon, action| {
+            const D: f32 = BAR_H - 6.0;
+            let hov = ui.is_hovered(x, b.y, D, b.h);
+            if hov {
+                c.fill_round_rect(x, b.y + 3.0, D, D, D * 0.5, white(0.16));
             }
-            let label = if hov { pal.big_text } else { pal.small_text };
-            c.draw_text_font(&pal.ui_font, name, tx + 2.0, ty + TILE + 5.0, pitch - 4.0, 15.0, 10.5, FontWeight::Medium, label.with_alpha(label.a * a), TextAlign::Center);
-            self.hits.push(HitTarget { x: tx, y: ty, w: pitch, h: ROW - 4.0, action: IslandAction::ScreenGo(url.to_string()), slider: None });
+            icons::draw(c, icon, x + (D - 13.0) * 0.5, b.y + (b.h - 13.0) * 0.5, 13.0, white(if hov { 1.0 } else { 0.72 }));
+            ui.hits.push(HitTarget { x, y: b.y, w: D, h: b.h, action, slider: None });
+        };
+        const STEP: f32 = BAR_H - 4.0;
+        for (icon, action) in [(icons::X, IslandAction::ScreenClose), (icons::UPLOAD, IslandAction::ScreenOpen), (icons::LAYERS, IslandAction::ScreenAside)] {
+            right -= STEP;
+            button(self, right, icon, action);
         }
-        if self.list_max_scroll > 0 {
-            self.draw_list_scrollbar(c, x + w - 4.0, y, shown as f32 * ROW - 4.0, shown, rows, pal, a);
+        if is_page {
+            button(self, x, icons::CHEVRON_LEFT, IslandAction::ScreenBack);
+            x += STEP;
         }
+        x += 8.0;
+        let w = right - x - 6.0;
+        let (text, action, ink) = match self.bar_says(rt) {
+            Some((t, action)) => (t, action, pal.accent.with_alpha(a)),
+            None => (rt.screen.source.as_ref().map(|s| s.title().to_string()).unwrap_or_default(), IslandAction::ScreenHandle, white(0.92)),
+        };
+        c.draw_text_font(&pal.ui_font, &text, x, b.y, w, b.h, 12.0, FontWeight::Medium, ink, TextAlign::Left);
+        self.hits.push(HitTarget { x: x - 6.0, y: b.y, w: w + 10.0, h: b.h, action, slider: None });
     }
 }
 

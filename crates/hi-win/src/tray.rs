@@ -14,7 +14,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
@@ -41,13 +41,19 @@ pub enum TrayAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IslandMenuAction {
     ToggleExpand,
+    /// Shows the copied link on the island.
+    ShowLink,
+    ShowFile,
+    ShowWindow(isize),
+    StopShowing,
     Hide,
     OpenSettings,
     Quit,
 }
 
-/// Shows a native Win32 context menu at the cursor when right-clicking the island.
-pub fn show_island_context_menu(owner_hwnd: isize, expanded: bool) -> Option<IslandMenuAction> {
+/// Shows a native Win32 context menu at the cursor when right-clicking the island. `on` is whether it is a screen
+/// now, and `link` whether a link was copied.
+pub fn show_island_context_menu(owner_hwnd: isize, expanded: bool, on: bool, link: bool) -> Option<IslandMenuAction> {
     unsafe {
         let hwnd = HWND(owner_hwnd as *mut _);
         let Ok(menu) = CreatePopupMenu() else {
@@ -58,6 +64,29 @@ pub fn show_island_context_menu(owner_hwnd: isize, expanded: bool) -> Option<Isl
             let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
         };
         add(1, if expanded { "Collapse" } else { "Expand" });
+        const WINDOWS: usize = 100;
+        let windows = crate::windows::list_open();
+        if let Ok(sub) = CreatePopupMenu() {
+            let put = |id: usize, label: &str, on: bool| {
+                // A single & would underline the next letter
+                let w = to_wide(&label.replace('&', "&&"));
+                let _ = AppendMenuW(sub, if on { MF_STRING } else { MF_STRING | MF_GRAYED }, id, PCWSTR(w.as_ptr()));
+            };
+            put(5, "Copied link", link);
+            put(6, "Video file…", true);
+            if !windows.is_empty() {
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+            }
+            for (i, w) in windows.iter().enumerate() {
+                let short: String = w.title.chars().take(48).collect();
+                put(WINDOWS + i, &short, true);
+            }
+            let w = to_wide("Show on island");
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
+        }
+        if on {
+            add(7, "Stop showing");
+        }
         add(2, "Hide ISLEit");
         add(3, "Settings…");
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -82,6 +111,10 @@ pub fn show_island_context_menu(owner_hwnd: isize, expanded: bool) -> Option<Isl
             2 => Some(IslandMenuAction::Hide),
             3 => Some(IslandMenuAction::OpenSettings),
             4 => Some(IslandMenuAction::Quit),
+            5 => Some(IslandMenuAction::ShowLink),
+            6 => Some(IslandMenuAction::ShowFile),
+            7 => Some(IslandMenuAction::StopShowing),
+            i if i >= WINDOWS => windows.get(i - WINDOWS).map(|w| IslandMenuAction::ShowWindow(w.hwnd)),
             _ => None,
         }
     }

@@ -32,7 +32,6 @@ pub enum WidgetTab {
     Plugins,
     Clock,
     Tandem,
-    Screen,
 }
 
 impl WidgetTab {
@@ -40,7 +39,6 @@ impl WidgetTab {
         Self::Live,
         Self::Tandem,
         Self::Media,
-        Self::Screen,
         Self::Battery,
         Self::Focus,
         Self::Mixer,
@@ -66,7 +64,6 @@ impl WidgetTab {
             Self::Plugins => "plugins",
             Self::Clock => "clock",
             Self::Tandem => "tandem",
-            Self::Screen => "screen",
         }
     }
 
@@ -84,7 +81,6 @@ impl WidgetTab {
             Self::Plugins => "Add-ons",
             Self::Clock => "Clock",
             Self::Tandem => "Tandem",
-            Self::Screen => "Screen",
         }
     }
 
@@ -102,7 +98,6 @@ impl WidgetTab {
             "plugins" | "addons" | "agents" => Some(Self::Plugins),
             "clock" | "pulse" => Some(Self::Clock),
             "tandem" | "assistant" => Some(Self::Tandem),
-            "screen" | "video" => Some(Self::Screen),
             _ => None,
         }
     }
@@ -133,13 +128,14 @@ pub enum BgUpdate {
     Watch(String),
 }
 
-/// The live picture in the Screen section.
+/// The live picture. While it shows, it is all there is of the island.
 #[derive(Default)]
 pub struct ScreenState {
-    pub windows: Vec<hi_win::windows::OpenWindow>,
     pub source: Option<crate::screen::Source>,
-    /// The home shows open windows in place of the apps.
-    pub show_windows: bool,
+    /// It keeps playing while the user looks at the island's sections.
+    pub aside: bool,
+    /// The page has not shown anything yet.
+    pub loading: bool,
     /// Where the open page is now.
     pub address: Option<String>,
     /// Width over height.
@@ -230,6 +226,11 @@ impl IslandRuntime {
             bg_rx,
             bg_tx,
         }
+    }
+
+    /// The island is a screen right now.
+    pub fn showing(&self) -> bool {
+        self.screen.source.is_some() && !self.screen.aside
     }
 
     pub fn enabled_tabs(&self) -> Vec<WidgetTab> {
