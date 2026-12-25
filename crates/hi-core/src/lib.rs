@@ -1,7 +1,8 @@
 //! `hi-core`: Platform-independent domain models, spring physics, Focus/Zen engine,
-//! local persistent stores, coding agent hub, and JSON-RPC IPC for ISLEit.
+//! local persistent stores, live activity feed, and JSON-RPC IPC for ISLEit.
 
-pub mod agents;
+pub mod activity;
+pub mod dock;
 pub mod focus;
 pub mod ipc;
 pub mod physics;

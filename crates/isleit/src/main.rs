@@ -8,23 +8,32 @@
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod avatar;
+mod compact;
 mod components;
+mod gestures;
 mod island_ui;
+mod motion;
+mod pages;
+mod place;
+mod screen;
 mod settings_ui;
 mod state;
+mod tandem;
 mod theme;
+mod volume;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hi_core::agents::ActivityHub;
 use hi_core::ipc::{self, IpcCommand, LivePluginCard};
-use hi_core::physics::{IslandPose, evaluate_vertical_drag};
-use hi_core::settings::{PluginEntry, Settings, default_data_dir};
+use hi_core::physics::IslandPose;
+use hi_core::settings::{PluginEntry, Settings, Theme, default_data_dir};
 use hi_glass::gpu::{GpuRenderer, WindowSurface};
 use hi_glass::{GlassOptions, LookParams, Shadow, island_win};
 use hi_win::tray::{IslandMenuAction, TrayAction};
@@ -38,24 +47,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
     VK_BACK, VK_ESCAPE, VK_RETURN,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetWindowLongW,
-    GetWindowRect, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
+    GetWindowRect, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, LoadIconW, MSG, PM_REMOVE,
     PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP,
+    SetCursor, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MBUTTONUP,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR,
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+    WS_POPUP, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER,
 };
-use windows_core::w;
+use windows_core::{PCWSTR, w};
 
-use crate::island_ui::{IslandAction, IslandUi, SliderKind, WINDOW_H, WINDOW_W};
+use crate::island_ui::{IslandAction, IslandUi, SliderKind};
+use crate::pages::Field;
+use crate::place::{Place, WINDOW_H, WINDOW_W};
 use crate::settings_ui::{
     ColorTarget, SETTINGS_H, SETTINGS_W, SettingsAction, SettingsSlider, SettingsUi,
 };
-use crate::state::{BgUpdate, IslandRuntime};
+use crate::state::{BgUpdate, IslandRuntime, WidgetTab};
+use crate::theme::Palette;
 
 const MA_ACTIVATE: isize = 1;
 const MA_NOACTIVATE: isize = 3;
@@ -82,6 +95,18 @@ struct AppState {
     last_activatable: bool,
     prev_lbutton_down: bool,
     external_drag: bool,
+    /// Shelf file about to be dragged out, and whether that is going on.
+    pending_drag_out: Option<PathBuf>,
+    dragging_out: bool,
+    host: Option<hi_win::windows::ScreenHost>,
+    assist: crossbeam_channel::Sender<tandem::Command>,
+    tandem_on: Arc<AtomicBool>,
+    allow_capture: bool,
+    /// The click being handled came from a real device, not from another program.
+    real_click: bool,
+    last_window_scan: Instant,
+    zipping: bool,
+    inbox_open: bool,
     quit: bool,
     last_frame: Instant,
     last_second_tick: Instant,
@@ -92,7 +117,12 @@ thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
 
+/// How long the island stays see-through after Ctrl is released over it.
+const PEEK_LINGER: Duration = Duration::from_millis(1500);
+
 static REVEAL_WAKE: AtomicBool = AtomicBool::new(false);
+/// Set when the display layout or DPI changed and the windows must be placed again.
+static RELAYOUT: AtomicBool = AtomicBool::new(false);
 
 fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
     APP.with(|cell| {
@@ -257,7 +287,7 @@ fn spawn_background_pollers(
                     let seq = hi_win::clipboard::sequence_number();
                     if seq != last_clip_seq {
                         last_clip_seq = seq;
-                        match hi_win::clipboard::read_clipboard() {
+                        match hi_win::clipboard::read_clipboard_for_history() {
                             Some(hi_win::clipboard::ClipboardPayload::Text(t)) => {
                                 let _ = tx_fast.send(BgUpdate::ClipboardText(t));
                             }
@@ -283,6 +313,7 @@ fn spawn_background_pollers(
         .name("hi-poll-sys".into())
         .spawn(move || {
             let mut tick = 0u64;
+            let mut wallpaper_at = None;
             let mut last_battray_empty = false;
             let plugins_dir = data_dir.join("plugins");
             let mut last_dir_sig = dir_signature(&plugins_dir);
@@ -292,7 +323,7 @@ fn spawn_background_pollers(
             loop {
                 let hwnd = island_hwnd.load(Ordering::Relaxed);
                 let _ = tx.send(BgUpdate::Pulse(hi_win::system::poll_system_pulse()));
-                let _ = tx.send(BgUpdate::Foreground(hi_win::system::poll_foreground(hwnd)));
+                let _ = tx.send(BgUpdate::ForegroundFullscreen(hi_win::system::is_foreground_fullscreen(hwnd)));
                 let notifs = hi_win::notifications::poll_notifications();
                 if !notifs.is_empty() || tick == 0 {
                     let _ = tx.send(BgUpdate::Notifications(notifs));
@@ -305,6 +336,15 @@ fn spawn_background_pollers(
                     } else if !last_battray_empty {
                         last_battray_empty = true;
                         let _ = tx.send(BgUpdate::BatTray(Vec::new()));
+                    }
+                }
+                if tick.is_multiple_of(5) {
+                    let stamp = hi_win::picture::wallpaper_stamp();
+                    if stamp != wallpaper_at {
+                        wallpaper_at = stamp;
+                        if let Some(rgb) = hi_win::picture::wallpaper_color() {
+                            let _ = tx.send(BgUpdate::Wallpaper(rgb));
+                        }
                     }
                 }
                 if tick > 0 && tick.is_multiple_of(4) {
@@ -364,6 +404,14 @@ fn spawn_background_pollers(
         });
 }
 
+/// Whether the message being handled was made by a mouse, pen or touch screen. Clicks that another program
+/// posts or injects are not.
+fn is_real_input() -> bool {
+    use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok() && source.originId == IMO_HARDWARE
+}
+
 fn loword_i16(v: isize) -> f32 {
     (v as i16) as f32
 }
@@ -380,7 +428,7 @@ unsafe extern "system" fn island_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => {
-            let allow = with_app(|app| app.island_ui.note_editing).unwrap_or(false);
+            let allow = with_app(|app| app.island_ui.typing.is_some()).unwrap_or(false);
             return LRESULT(if allow { MA_ACTIVATE } else { MA_NOACTIVATE });
         }
         WM_NCCALCSIZE => return LRESULT(0),
@@ -390,17 +438,9 @@ unsafe extern "system" fn island_wnd_proc(
                 y: hiword_i16(lp.0) as i32,
             };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let scale = island_win::dpi_scale(hwnd.0 as isize);
-            let cx = pt.x as f32 / scale;
-            let cy = pt.y as f32 / scale;
             let hit = with_app(|app| {
-                let (px, py, pw, ph) = app.island_ui.pill_rect;
-                if app.rt.pose == IslandPose::Tucked {
-                    ((WINDOW_W - 260.0) * 0.5..=(WINDOW_W + 260.0) * 0.5).contains(&cx)
-                        && (0.0..=16.0).contains(&cy)
-                } else {
-                    cx >= px - 4.0 && cx <= px + pw + 4.0 && cy >= py - 2.0 && cy <= py + ph + 4.0
-                }
+                let scale = app.island_ui.place.scale();
+                app.island_ui.press.is_some() || app.island_ui.covers(&app.rt, pt.x as f32 / scale, pt.y as f32 / scale)
             })
             .unwrap_or(false);
             return LRESULT(if hit { HTCLIENT as isize } else { HTTRANSPARENT as isize });
@@ -413,10 +453,9 @@ unsafe extern "system" fn island_wnd_proc(
                 dwHoverTime: 0,
             };
             let _ = TrackMouseEvent(&mut tme);
-            let scale = island_win::dpi_scale(hwnd.0 as isize);
-            let x = loword_i16(lp.0) / scale;
-            let y = hiword_i16(lp.0) / scale;
             with_app(|app| {
+                let scale = app.island_ui.place.scale();
+                let (x, y) = (loword_i16(lp.0) / scale, hiword_i16(lp.0) / scale);
                 app.island_ui.cursor_css = (x, y);
                 app.island_ui.hovered = true;
                 app.island_ui.unhovered_at = None;
@@ -425,10 +464,14 @@ unsafe extern "system" fn island_wnd_proc(
                     let v = ((x - sx) / sw.max(1.0)).clamp(0.0, 1.0);
                     apply_island_slider(app, kind, v);
                     app.dirty_island = true;
-                } else if let Some(start_y) = app.island_ui.drag_start_y {
-                    app.island_ui.drag_current_dy = y - start_y;
-                    app.dirty_island = true;
+                } else if app.island_ui.press.is_some() {
+                    // The window moves with the island, so the hand is read from the screen
+                    if let Some(px) = hi_win::system::cursor_pos() {
+                        let at = app.island_ui.place.to_window(px);
+                        gestures::drag(app, px, at);
+                    }
                 } else {
+                    app.island_ui.grip = app.island_ui.grip_at(&app.rt, x, y);
                     app.dirty_island = true;
                 }
             });
@@ -437,6 +480,7 @@ unsafe extern "system" fn island_wnd_proc(
         WM_MOUSELEAVE => {
             with_app(|app| {
                 app.island_ui.cursor_css = (-100.0, -100.0);
+                app.island_ui.grip = None;
                 app.island_ui.hovered = false;
                 if app.rt.pose == IslandPose::Expanded && app.island_ui.unhovered_at.is_none() {
                     app.island_ui.unhovered_at = Some(Instant::now());
@@ -448,7 +492,7 @@ unsafe extern "system" fn island_wnd_proc(
         WM_KEYDOWN => {
             let vk = wp.0 as u16;
             with_app(|app| {
-                if !app.island_ui.note_editing {
+                if app.island_ui.typing.is_none() {
                     if vk == VK_ESCAPE.0 && app.rt.pose == IslandPose::Expanded {
                         app.rt.pose = IslandPose::Compact;
                         app.island_ui.unhovered_at = None;
@@ -458,20 +502,13 @@ unsafe extern "system" fn island_wnd_proc(
                     return;
                 }
                 if vk == VK_ESCAPE.0 {
-                    app.island_ui.note_editing = false;
-                    app.island_ui.note_draft.clear();
+                    app.island_ui.stop_typing();
                     app.dirty_island = true;
                 } else if vk == VK_RETURN.0 {
-                    let txt = app.island_ui.note_draft.trim().to_string();
-                    if !txt.is_empty() {
-                        app.rt.notes.add(txt);
-                        app.island_ui.set_feedback("Saved");
-                    }
-                    app.island_ui.note_editing = false;
-                    app.island_ui.note_draft.clear();
+                    gestures::submit(app);
                     app.dirty_island = true;
                 } else if vk == VK_BACK.0 {
-                    app.island_ui.note_draft.pop();
+                    app.island_ui.draft.pop();
                     app.dirty_island = true;
                 }
             });
@@ -479,49 +516,74 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_CHAR => {
             let ch = wp.0 as u32;
+            const CTRL_V: u32 = 0x16;
+            if ch == CTRL_V
+                && let Some(hi_win::clipboard::ClipboardPayload::Text(t)) = hi_win::clipboard::read_clipboard()
+            {
+                with_app(|app| {
+                    if let Some(field) = app.island_ui.typing {
+                        let room = draft_limit(field).saturating_sub(app.island_ui.draft.chars().count());
+                        app.island_ui.draft.extend(t.chars().map(|c| if c.is_control() { ' ' } else { c }).take(room));
+                        app.dirty_island = true;
+                    }
+                });
+            }
             if let Some(c) = char::from_u32(ch)
                 && !c.is_control()
             {
                 with_app(|app| {
-                    if app.island_ui.note_editing && app.island_ui.note_draft.len() < 200 {
-                        app.island_ui.note_draft.push(c);
+                    if app.island_ui.typing.is_some_and(|f| app.island_ui.draft.chars().count() < draft_limit(f)) {
+                        app.island_ui.draft.push(c);
                         app.dirty_island = true;
                     }
                 });
             }
             return LRESULT(0);
         }
+        WM_SETCURSOR => {
+            let grip = with_app(|app| app.island_ui.grip.map(|g| (g, app.island_ui.place.spot.walls().1 > 0.0))).flatten();
+            if let Some((grip, above)) = grip
+                && let Ok(cursor) = LoadCursorW(None, gestures::cursor_for(grip, above))
+            {
+                SetCursor(Some(cursor));
+                return LRESULT(1);
+            }
+        }
+        WM_MBUTTONUP => {
+            with_app(|app| {
+                handle_island_action(app, IslandAction::ToggleMicMute);
+                let muted = app.rt.audio.mic_muted;
+                gestures::toast(app, if muted { "Mic muted" } else { "Mic on" }, "");
+            });
+            return LRESULT(0);
+        }
         WM_LBUTTONDOWN => {
-            let scale = island_win::dpi_scale(hwnd.0 as isize);
-            let x = loword_i16(lp.0) / scale;
-            let y = hiword_i16(lp.0) / scale;
             let _ = SetCapture(hwnd);
             with_app(|app| {
+                let scale = app.island_ui.place.scale();
+                let (x, y) = (loword_i16(lp.0) / scale, hiword_i16(lp.0) / scale);
                 app.island_ui.cursor_css = (x, y);
                 app.island_ui.pressing = true;
                 app.island_ui.last_active_at = Instant::now();
-                if let Some(hit) = app.island_ui.hit_test(x, y) {
-                    if let Some(kind) = hit.slider {
-                        let sx = hit.x + 7.0;
-                        let sw = (hit.w - 14.0).max(1.0);
-                        app.island_ui.active_slider = Some((kind, sx, sw));
-                        let v = ((x - sx) / sw).clamp(0.0, 1.0);
-                        apply_island_slider(app, kind, v);
-                    } else if matches!(hit.action, IslandAction::ExpandOrCollapse) {
-                        app.island_ui.drag_start_y = Some(y);
-                        app.island_ui.drag_current_dy = 0.0;
-                    }
+                let slider = app.island_ui.hit_test(x, y).and_then(|hit| hit.slider.map(|kind| (kind, hit.x, hit.w)));
+                if let Some((kind, hx, hw)) = slider {
+                    let inset = app.island_ui.slider_inset();
+                    let (sx, sw) = (hx + inset, (hw - inset * 2.0).max(1.0));
+                    app.island_ui.active_slider = Some((kind, sx, sw));
+                    apply_island_slider(app, kind, ((x - sx) / sw).clamp(0.0, 1.0));
+                } else if let Some(px) = hi_win::system::cursor_pos() {
+                    gestures::press(app, px, (x, y));
                 }
                 app.dirty_island = true;
             });
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let scale = island_win::dpi_scale(hwnd.0 as isize);
-            let x = loword_i16(lp.0) / scale;
-            let y = hiword_i16(lp.0) / scale;
-            let _ = ReleaseCapture();
+            let real = is_real_input();
             with_app(|app| {
+                app.real_click = real;
+                let scale = app.island_ui.place.scale();
+                let (x, y) = (loword_i16(lp.0) / scale, hiword_i16(lp.0) / scale);
                 app.island_ui.pressing = false;
                 if let Some((kind, _, _)) = app.island_ui.active_slider.take() {
                     if matches!(kind, SliderKind::MasterVol)
@@ -533,31 +595,18 @@ unsafe extern "system" fn island_wnd_proc(
                     app.dirty_island = true;
                     return;
                 }
-                if let Some(_sy) = app.island_ui.drag_start_y.take() {
-                    let dy = app.island_ui.drag_current_dy;
-                    app.island_ui.drag_current_dy = 0.0;
-                    if dy.abs() >= 18.0 {
-                        let (next_pose, next_shape) = evaluate_vertical_drag(
-                            app.rt.pose,
-                            app.rt.settings.shape,
-                            app.rt.settings.allow_drag_reshape,
-                            dy,
-                        );
-                        app.rt.pose = next_pose;
-                        if next_shape != app.rt.settings.shape {
-                            app.rt.settings.shape = next_shape;
-                            let _ = app.rt.settings.save(&app.rt.data_dir);
-                            app.dirty_settings = true;
-                        }
-                        app.dirty_island = true;
-                        return;
-                    }
+                if let Some(px) = hi_win::system::cursor_pos()
+                    && gestures::release(app, px, (x, y))
+                {
+                    return;
                 }
                 if let Some(hit) = app.island_ui.hit_test(x, y) {
                     handle_island_action(app, hit.action);
                     app.dirty_island = true;
                 }
             });
+            // After the handler: this sends WM_CAPTURECHANGED, which clears the drag state read above
+            let _ = ReleaseCapture();
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
@@ -593,8 +642,7 @@ unsafe extern "system" fn island_wnd_proc(
             with_app(|app| {
                 app.island_ui.pressing = false;
                 app.island_ui.active_slider = None;
-                app.island_ui.drag_start_y = None;
-                app.island_ui.drag_current_dy = 0.0;
+                gestures::cancel(app);
                 app.dirty_island = true;
             });
             return LRESULT(0);
@@ -626,33 +674,8 @@ unsafe extern "system" fn island_wnd_proc(
             });
             return LRESULT(0);
         }
-        WM_DROPFILES => {
-            let hdrop = HDROP(wp.0 as *mut _);
-            let count = DragQueryFileW(hdrop, u32::MAX, None);
-            let mut paths = Vec::new();
-            for i in 0..count {
-                let len = DragQueryFileW(hdrop, i, None);
-                if len > 0 {
-                    let mut buf = vec![0u16; len as usize + 1];
-                    DragQueryFileW(hdrop, i, Some(&mut buf));
-                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
-                }
-            }
-            DragFinish(hdrop);
-            if !paths.is_empty() {
-                with_app(|app| {
-                    if app.rt.shelf.add_paths(&paths) > 0 {
-                        app.island_ui.manually_hidden = false;
-                        app.island_ui.hidden_at = None;
-                        app.island_ui.last_active_at = Instant::now();
-                        island_win::set_visible(app.island_hwnd, true);
-                        island_win::ensure_topmost(app.island_hwnd);
-                        app.island_ui.switch_tab(&mut app.rt, crate::state::WidgetTab::Shelf, 1.0);
-                        app.rt.pose = IslandPose::Expanded;
-                        app.dirty_island = true;
-                    }
-                });
-            }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            RELAYOUT.store(true, Ordering::Release);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -672,6 +695,21 @@ unsafe extern "system" fn settings_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_NCCALCSIZE => return LRESULT(0),
+        WM_DPICHANGED => {
+            // Windows passes the window rect already scaled for the new DPI
+            let r = *(lp.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            with_app(|app| app.dirty_settings = true);
+            return LRESULT(0);
+        }
         WM_CLOSE => {
             with_app(|app| {
                 app.settings_open = false;
@@ -714,8 +752,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     ny,
                     0,
                     0,
-                    windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                    SWP_NOSIZE | SWP_NOZORDER,
                 );
             }
             return LRESULT(0);
@@ -759,7 +796,6 @@ unsafe extern "system" fn settings_wnd_proc(
             let scale = island_win::dpi_scale(hwnd.0 as isize);
             let x = loword_i16(lp.0) / scale;
             let y = hiword_i16(lp.0) / scale;
-            let _ = ReleaseCapture();
             with_app(|app| {
                 if app.dragging_settings.take().is_some() {
                     return;
@@ -774,6 +810,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     app.dirty_island = true;
                 }
             });
+            // After the handler: this sends WM_CAPTURECHANGED, which clears the drag state read above
+            let _ = ReleaseCapture();
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
@@ -795,12 +833,9 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) as i16) as i32;
             with_app(|app| {
-                if app.settings_ui.page == crate::settings_ui::SettingsPage::Widgets {
-                    app.settings_ui.widgets_scroll = (app.settings_ui.widgets_scroll
-                        - (delta as f32 / 120.0) * 38.0)
-                        .clamp(0.0, app.settings_ui.widgets_max_scroll);
-                    app.dirty_settings = true;
-                }
+                let ui = &mut app.settings_ui;
+                ui.scroll = (ui.scroll - (delta as f32 / 120.0) * 38.0).clamp(0.0, ui.max_scroll);
+                app.dirty_settings = true;
             });
             return LRESULT(0);
         }
@@ -816,6 +851,56 @@ fn open_settings_window(app: &mut AppState) {
         app.pending_hide_settings = false;
         app.pending_show_settings = true;
     }
+}
+
+/// Longest text a field takes.
+fn draft_limit(field: Field) -> usize {
+    match field {
+        Field::Note => 400,
+        Field::Ask => 4000,
+        Field::Link => 2000,
+    }
+}
+
+/// Opens the island on a section, bringing it back if it was hidden.
+fn open_tab(app: &mut AppState, tab: WidgetTab) {
+    app.island_ui.manually_hidden = false;
+    app.island_ui.hidden_at = None;
+    app.island_ui.last_active_at = Instant::now();
+    app.island_ui.unhovered_at = None;
+    island_win::set_visible(app.island_hwnd, true);
+    app.island_ui.switch_tab(&mut app.rt, tab, 1.0);
+    app.rt.pose = IslandPose::Expanded;
+    app.dirty_island = true;
+}
+
+/// Goes to what a notification is about and gets out of the way.
+fn open_note(app: &mut AppState, id: u64) {
+    let items = &app.rt.inbox.items;
+    let Some(mut n) = items.iter().find(|n| n.id == id).cloned() else { return };
+    // Older ones only have the app's name; a newer one from the same app knows the rest
+    if n.app_id.is_empty() && let Some(same) = items.iter().find(|o| !o.app_id.is_empty() && o.app_name == n.app_name) {
+        n.app_id = same.app_id.clone();
+    }
+    app.rt.inbox.mark_read(id);
+    if n.app_id.is_empty() && n.link.is_empty() {
+        app.island_ui.set_feedback("Sender unknown");
+        return;
+    }
+    hi_win::apps::follow(&n.app_id, &n.link, &n.args);
+    app.rt.pose = IslandPose::Compact;
+    app.island_ui.unhovered_at = None;
+    app.island_ui.last_active_at = Instant::now();
+}
+
+/// Adds files to the Shelf and shows it, bringing a hidden island back.
+fn add_to_shelf(app: &mut AppState, paths: &[PathBuf]) {
+    if app.rt.shelf.add_paths(paths) == 0 {
+        return;
+    }
+    open_tab(app, WidgetTab::Shelf);
+    island_win::ensure_topmost(app.island_hwnd);
+    app.dirty_settings = true;
 }
 
 fn apply_island_slider(app: &mut AppState, kind: SliderKind, v: f32) {
@@ -854,6 +939,9 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
         IslandAction::ToastClicked => {
             let target_tab = app.rt.active_toast_tab.take();
             app.rt.active_toast = None;
+            if target_tab == Some(crate::state::WidgetTab::Inbox) {
+                return open_note(app, app.rt.toast_note);
+            }
             if let Some(tab) = target_tab {
                 app.island_ui.switch_tab(&mut app.rt, tab, 1.0);
             }
@@ -862,10 +950,7 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
             app.island_ui.unhovered_at = None;
         }
         IslandAction::OpenTab(tab) => {
-            app.island_ui.switch_tab(&mut app.rt, tab, 1.0);
-            app.rt.pose = IslandPose::Expanded;
-            app.island_ui.last_active_at = Instant::now();
-            app.island_ui.unhovered_at = None;
+            open_tab(app, tab);
         }
         IslandAction::SelectTab(tab) => {
             let tabs = app.rt.enabled_tabs();
@@ -929,16 +1014,20 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
         }
         IslandAction::SetAppVol(pid, v) => hi_win::audio::set_app_volume(pid, v),
         IslandAction::ShelfZip => {
-            if !app.rt.shelf.items.is_empty() {
+            if !app.rt.shelf.items.is_empty() && !app.zipping {
                 let out_dir = dirs::desktop_dir().unwrap_or_else(|| app.rt.data_dir.clone());
-                let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                let stamp = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S").to_string();
                 let dest = out_dir.join(format!("ISLEit-Shelf-{stamp}.zip"));
-                if let Ok(n) = app.rt.shelf.quick_zip(&dest)
-                    && n > 0
-                {
-                    hi_win::system::reveal_in_folder(&dest);
-                    app.island_ui.set_feedback("Zipped");
-                }
+                let shelf = app.rt.shelf.clone();
+                let tx = app.rt.bg_tx.clone();
+                app.zipping = std::thread::Builder::new()
+                    .name("hi-shelf-zip".into())
+                    .spawn(move || {
+                        let packed = matches!(shelf.quick_zip(&dest), Ok(n) if n > 0);
+                        let _ = tx.send(BgUpdate::ShelfZipped(packed.then_some(dest)));
+                    })
+                    .is_ok();
+                app.island_ui.set_feedback("Zipping");
             }
         }
         IslandAction::ShelfClear => {
@@ -965,16 +1054,16 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
         IslandAction::PinClip(id) => app.rt.clipboard.toggle_pin(&id),
         IslandAction::RemoveClip(id) => app.rt.clipboard.remove(&id),
         IslandAction::ClearClips => {
-            if !app.rt.clipboard.items.is_empty() {
+            if app.rt.clipboard.items.iter().any(|i| !i.pinned) {
                 app.rt.clipboard.clear();
                 app.island_ui.set_feedback("Cleared");
             }
         }
         IslandAction::NoteStartEdit => {
-            app.island_ui.note_editing = !app.island_ui.note_editing;
-            if app.island_ui.note_editing {
-                app.island_ui.note_draft.clear();
-                app.pending_focus_island = true;
+            if app.island_ui.is_noting() {
+                app.island_ui.stop_typing();
+            } else {
+                gestures::type_in(app, Field::Note);
             }
         }
         IslandAction::NotePaste => {
@@ -1004,8 +1093,9 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
             }
         }
         IslandAction::InboxDismiss(id) => app.rt.inbox.dismiss(id),
-        IslandAction::InboxMarkRead(id) => app.rt.inbox.mark_read(id),
+        IslandAction::InboxOpen(id) => open_note(app, id),
         IslandAction::LaunchPlugin(cmd) => hi_win::system::launch_command(&cmd),
+        other => gestures::act(app, other),
     }
 }
 
@@ -1069,6 +1159,7 @@ fn handle_settings_action(app: &mut AppState, act: SettingsAction) {
             app.pending_hide_settings = true;
         }
         SettingsAction::SelectPage(p) => app.settings_ui.select_page(p),
+        SettingsAction::SetTheme(theme) => app.rt.settings.theme = theme,
         SettingsAction::SetShape(sh) => {
             app.rt.settings.shape = sh;
             app.rt.motion.kick_pulse(24.0, 12.0);
@@ -1129,8 +1220,31 @@ fn handle_settings_action(app: &mut AppState, act: SettingsAction) {
         SettingsAction::ToggleFullscreen => {
             app.rt.settings.tuck_in_fullscreen = !app.rt.settings.tuck_in_fullscreen;
         }
-        SettingsAction::ToggleDragReshape => {
-            app.rt.settings.allow_drag_reshape = !app.rt.settings.allow_drag_reshape;
+        SettingsAction::ToggleDragMove => app.rt.settings.drag_to_move = !app.rt.settings.drag_to_move,
+        SettingsAction::ToggleFace => app.rt.settings.face = !app.rt.settings.face,
+        SettingsAction::TogglePeekStrip => app.rt.settings.peek_strip = !app.rt.settings.peek_strip,
+        SettingsAction::ToggleTandem => {
+            app.rt.settings.tandem = !app.rt.settings.tandem;
+            app.tandem_on.store(app.rt.settings.tandem, Ordering::Relaxed);
+            if !app.rt.settings.tandem {
+                app.rt.assist.apply(tandem::Update::Offline { installed: app.rt.assist.installed });
+                if app.rt.active_tab == WidgetTab::Tandem {
+                    app.island_ui.switch_tab(&mut app.rt, WidgetTab::Live, -1.0);
+                }
+            }
+        }
+        SettingsAction::SetVolumeStyle(v) => app.rt.settings.volume_style = v,
+        SettingsAction::SetSpot(spot) => {
+            let len = app.island_ui.flat_len(&app.rt);
+            app.rt.pose = IslandPose::Compact;
+            app.island_ui.place.send(&app.rt.settings, len, spot);
+        }
+        SettingsAction::ResetSize => {
+            let d = Settings::default();
+            app.rt.settings.compact_len = d.compact_len;
+            app.rt.settings.side_len = d.side_len;
+            app.rt.settings.arms = d.arms;
+            app.rt.settings.panel_zoom = d.panel_zoom;
         }
         SettingsAction::ToggleClock12h => {
             app.rt.settings.clock_12h = !app.rt.settings.clock_12h;
@@ -1235,6 +1349,22 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
             let _ = app.rt.settings.save(&app.rt.data_dir);
             app.dirty_settings = true;
         }
+        IpcCommand::SetTheme(t) => {
+            app.rt.settings.theme = t;
+            gestures::save(app);
+            app.dirty_settings = true;
+        }
+        IpcCommand::SetVolumeStyle(v) => {
+            app.rt.settings.volume_style = v;
+            gestures::save(app);
+            app.dirty_settings = true;
+        }
+        IpcCommand::Move(spot) => handle_settings_action(app, SettingsAction::SetSpot(spot)),
+        IpcCommand::Watch(what) => {
+            if let Some(url) = gestures::watchable(&what) {
+                gestures::watch_page(app, url);
+            }
+        }
         IpcCommand::SetNavStyle(nav) => {
             app.rt.settings.nav_style = nav;
             app.rt.motion.kick_pulse(12.0, 6.0);
@@ -1252,11 +1382,7 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
             app.dirty_settings = true;
         }
         IpcCommand::ShelfAdd(paths) => {
-            if app.rt.shelf.add_paths(&paths) > 0 {
-                app.island_ui.last_active_at = Instant::now();
-                app.island_ui.switch_tab(&mut app.rt, crate::state::WidgetTab::Shelf, 1.0);
-                app.rt.pose = IslandPose::Expanded;
-            }
+            add_to_shelf(app, &paths);
         }
         IpcCommand::ActivityUpdate(act) => app.rt.hub.upsert_activity(act),
         IpcCommand::ActivityClear(id) => app.rt.hub.remove_activity(&id),
@@ -1304,7 +1430,6 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
             }
             app.dirty_settings = true;
         }
-        IpcCommand::AgentEvent(ev) => app.rt.hub.record_event(ev),
     }
     app.dirty_island = true;
 }
@@ -1337,16 +1462,56 @@ fn handle_tray(app: &mut AppState, act: TrayAction) {
     }
 }
 
-fn create_windows() -> (isize, isize) {
+/// Finds the screens again and puts the island's window at its spot, sized for that screen.
+fn place_island(app: &mut AppState) -> ((i32, i32), f32) {
+    app.island_ui.place.relayout(&app.rt.settings, island_win::screens());
+    (app.island_ui.place.origin, app.island_ui.place.scale())
+}
+
+fn center_on_primary(hwnd: isize) {
+    let (mon_l, mon_t, mon_w, mon_h) = island_win::primary_monitor_rect();
+    if let Some((l, t, r, b)) = island_win::window_rect_px(hwnd) {
+        let x = mon_l + (mon_w - (r - l)) / 2;
+        let y = mon_t + (mon_h - (b - t)) / 2;
+        unsafe {
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(HWND(hwnd as *mut _), None, x, y, 0, 0, flags);
+        }
+    }
+}
+
+/// GPU renderer plus one swapchain per window, rebuilt together when the device is lost.
+struct Gfx {
+    gpu: GpuRenderer,
+    island: WindowSurface,
+    settings: WindowSurface,
+}
+
+impl Gfx {
+    fn open(island_hwnd: isize, island_scale: f32, settings_hwnd: isize) -> Option<Self> {
+        let log_err = |e| log::error!("GPU setup failed: {e}");
+        let gpu = GpuRenderer::new().map_err(log_err).ok()?;
+        let surface = |hwnd: isize, w: f32, h: f32, sc: f32| {
+            gpu.create_surface(hwnd, (w * sc) as u32, (h * sc) as u32).map_err(log_err).ok()
+        };
+        let island = surface(island_hwnd, WINDOW_W, WINDOW_H, island_scale)?;
+        let settings = surface(settings_hwnd, SETTINGS_W, SETTINGS_H, island_win::dpi_scale(settings_hwnd))?;
+        Some(Self { gpu, island, settings })
+    }
+}
+
+fn create_windows(origin: (i32, i32), island_scale: f32) -> (isize, isize) {
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+
+        let icon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default();
 
         let island_cls = WNDCLASSW {
             lpfnWndProc: Some(island_wnd_proc),
             hInstance: hinst.into(),
             hCursor: cursor,
+            hIcon: icon,
             lpszClassName: w!("ISLEitNative"),
             ..Default::default()
         };
@@ -1356,6 +1521,7 @@ fn create_windows() -> (isize, isize) {
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: hinst.into(),
             hCursor: cursor,
+            hIcon: icon,
             lpszClassName: w!("ISLEitSettingsNative"),
             ..Default::default()
         };
@@ -1368,10 +1534,10 @@ fn create_windows() -> (isize, isize) {
             w!("ISLEitNative"),
             w!("ISLEit"),
             WS_POPUP,
-            mon_l + (mon_w - WINDOW_W as i32) / 2,
-            mon_t,
-            WINDOW_W as i32,
-            WINDOW_H as i32,
+            origin.0,
+            origin.1,
+            (WINDOW_W * island_scale) as i32,
+            (WINDOW_H * island_scale) as i32,
             None,
             None,
             Some(hinst.into()),
@@ -1379,16 +1545,12 @@ fn create_windows() -> (isize, isize) {
         )
         .expect("CreateWindowExW island failed");
 
-        let scale = island_win::dpi_scale(island_hwnd.0 as isize);
-        let pw = (WINDOW_W * scale) as i32;
-        let ph = (WINDOW_H * scale) as i32;
         island_win::make_frameless_glass_window(island_hwnd.0 as isize);
-        island_win::set_island_rect(island_hwnd.0 as isize, mon_l + (mon_w - pw) / 2, mon_t, pw, ph);
-        DragAcceptFiles(island_hwnd, true);
         let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);
+        let on_primary = island_win::screens().first().map_or(1.0, |s| s.scale);
 
-        let sw = (SETTINGS_W * scale) as i32;
-        let sh = (SETTINGS_H * scale) as i32;
+        let sw = (SETTINGS_W * on_primary) as i32;
+        let sh = (SETTINGS_H * on_primary) as i32;
         let settings_hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             w!("ISLEitSettingsNative"),
@@ -1408,6 +1570,63 @@ fn create_windows() -> (isize, isize) {
 
         (island_hwnd.0 as isize, settings_hwnd.0 as isize)
     }
+}
+
+/// Keeps the live picture in place over the open Screen section, and hides it everywhere else.
+fn step_screen(app: &mut AppState) {
+    let on_page = app.rt.pose == IslandPose::Expanded && app.rt.active_tab == WidgetTab::Screen;
+    if on_page && app.rt.screen.source.is_none() && app.last_window_scan.elapsed() >= Duration::from_secs(1) {
+        app.last_window_scan = Instant::now();
+        let list = hi_win::windows::list_open();
+        if app.rt.screen.windows != list {
+            app.rt.screen.windows = list;
+            app.dirty_island = true;
+        }
+    }
+    let Some(host) = &mut app.host else { return };
+    if host.is_gone() {
+        gestures::close_screen(app);
+        app.island_ui.set_feedback("It closed");
+        return;
+    }
+    if let Some(a) = host.aspect()
+        && (a - app.rt.screen.aspect).abs() > 0.01
+    {
+        app.rt.screen.aspect = a;
+        app.dirty_island = true;
+    }
+    if let (Some(title), Some(screen::Source::Page { title: shown, .. })) = (host.title(), &mut app.rt.screen.source)
+        && *shown != title
+    {
+        *shown = title;
+        app.dirty_island = true;
+    }
+    let address = host.address();
+    if app.rt.screen.address != address {
+        app.rt.screen.address = address;
+        app.dirty_island = true;
+    }
+    // The player's own full screen button fills the island's screen
+    if host.is_full() && app.rt.screen.source.is_some() {
+        let r = app.island_ui.place.screens.get(app.island_ui.place.screen).map(|s| s.rect);
+        host.place(r.map(|(x, y, w, h)| (x, y, w, h, 0)));
+        return;
+    }
+    let ready = on_page && !app.island_ui.peeking && app.island_ui.panel_is_open(&app.rt);
+    let at = app.island_ui.screen_body.filter(|_| ready && app.rt.screen.source.is_some()).map(|b| {
+        let (k, o) = (app.island_ui.place.scale(), app.island_ui.place.origin);
+        let px = |v: f32, o: i32| (v * k).round() as i32 + o;
+        (px(b.x, o.0), px(b.y, o.1), (b.w * k).round() as i32, (b.h * k).round() as i32, (6.0 * k) as i32)
+    });
+    host.place(at);
+}
+
+fn instance_name(data_dir: &std::path::Path) -> String {
+    let _ = std::fs::create_dir_all(data_dir);
+    let full = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let mut hasher = DefaultHasher::new();
+    full.to_string_lossy().to_lowercase().hash(&mut hasher);
+    format!("isleit.{:016x}", hasher.finish())
 }
 
 fn send_cli_rpc(data_dir: &std::path::Path, method: &str, mut params: serde_json::Map<String, serde_json::Value>) -> bool {
@@ -1569,14 +1788,20 @@ fn main() {
     if handle_cli_oneshot(&args, &data_dir) {
         return;
     }
-    // Single-instance wake: if ISLEit is already running, show it and exit
-    if !args.iter().any(|a| a == "--allow-capture")
-        && send_cli_rpc(&data_dir, "isleit.show", serde_json::Map::new())
-    {
+    // One copy per data folder: a second launch shows the running island and exits
+    if !args.iter().any(|a| a == "--allow-capture") && !hi_win::system::claim_single_instance(&instance_name(&data_dir)) {
+        // The first copy may still be starting, so give it a moment to answer
+        for _ in 0..20 {
+            if send_cli_rpc(&data_dir, "isleit.show", serde_json::Map::new()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
         return;
     }
-    let hub = Arc::new(ActivityHub::new());
-    let rt = IslandRuntime::new(data_dir.clone(), hub.clone());
+    let mut rt = IslandRuntime::new(data_dir.clone());
+    // The installer can add the entry too, so the registry decides what the switch shows
+    rt.settings.start_with_windows = hi_win::system::starts_with_windows();
     let bg_tx = rt.bg_tx.clone();
 
     let rpc_tx = bg_tx.clone();
@@ -1585,8 +1810,6 @@ fn main() {
     }) {
         log::info!("ISLEit RPC listening on 127.0.0.1:{}", info.port);
     }
-
-    hi_win::agent_pipes::start_agent_pipes(hub);
 
     let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
     hi_win::tray::start_tray(tray_tx);
@@ -1599,7 +1822,18 @@ fn main() {
             }
         });
 
-    let (island_hwnd, settings_hwnd) = create_windows();
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let mut island_ui = IslandUi::new(Place::new(&rt.settings, island_win::screens()));
+    island_ui.still = !hi_win::system::animations_on();
+    let first_scale = island_ui.place.scale();
+    let (island_hwnd, settings_hwnd) = create_windows(island_ui.place.origin, first_scale);
+    hi_win::drag::accept_drops(island_hwnd, |e| {
+        with_app(|app| gestures::on_drop(app, e));
+    });
+    let tandem_on = Arc::new(AtomicBool::new(rt.settings.tandem));
+    let assist = tandem::start(bg_tx.clone(), tandem_on.clone(), &rt.settings.tandem_exe);
     let hwnd_atomic = Arc::new(AtomicIsize::new(island_hwnd));
     let shared_plugins = Arc::new(Mutex::new(rt.settings.plugins.clone()));
     let initial_bat = rt
@@ -1631,14 +1865,8 @@ fn main() {
         REVEAL_WAKE.store(true, Ordering::Release);
     });
 
-    let mut gpu = GpuRenderer::new().expect("Failed to initialize unified D3D11 + DirectWrite renderer");
-    let scale = island_win::dpi_scale(island_hwnd);
-    let mut island_surf: WindowSurface = gpu
-        .create_surface(island_hwnd, (WINDOW_W * scale) as u32, (WINDOW_H * scale) as u32)
-        .expect("Failed to create island surface");
-    let mut settings_surf: WindowSurface = gpu
-        .create_surface(settings_hwnd, (SETTINGS_W * scale) as u32, (SETTINGS_H * scale) as u32)
-        .expect("Failed to create settings surface");
+    let mut gfx = Gfx::open(island_hwnd, first_scale, settings_hwnd);
+    assert!(gfx.is_some(), "failed to initialize the D3D11 + DirectWrite renderer");
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(AppState {
@@ -1646,7 +1874,7 @@ fn main() {
             island_hwnd,
             settings_hwnd,
             settings_open: false,
-            island_ui: IslandUi::new(),
+            island_ui,
             settings_ui: SettingsUi::new(),
             dragging_settings: None,
             shared_plugins,
@@ -1661,6 +1889,16 @@ fn main() {
             last_activatable: false,
             prev_lbutton_down: false,
             external_drag: false,
+            pending_drag_out: None,
+            dragging_out: false,
+            host: None,
+            assist,
+            tandem_on,
+            allow_capture,
+            real_click: false,
+            last_window_scan: Instant::now() - Duration::from_secs(5),
+            zipping: false,
+            inbox_open: false,
             quit: false,
             last_frame: Instant::now(),
             last_second_tick: Instant::now(),
@@ -1672,9 +1910,13 @@ fn main() {
     let mut ext_reveal_until: Option<Instant> = None;
     let mut last_desk_poll = Instant::now();
     let mut last_present_at = Instant::now() - Duration::from_secs(1);
+    // True once the hidden island has been presented as fully transparent
+    let mut tucked_cleared = false;
+    let mut window_at = (i32::MIN, i32::MIN);
 
     // Unified single-swapchain Win32 message + D3D11/DirectWrite frame loop
     'main_loop: loop {
+        let frame_start = Instant::now();
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1684,6 +1926,32 @@ fn main() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+
+        let Some(g) = gfx.as_mut() else {
+            std::thread::sleep(Duration::from_millis(250));
+            let scale = with_app(|app| app.island_ui.place.scale()).unwrap_or(1.0);
+            gfx = Gfx::open(island_hwnd, scale, settings_hwnd);
+            tucked_cleared = false;
+            with_app(|app| {
+                app.dirty_island = true;
+                app.dirty_settings = true;
+            });
+            continue;
+        };
+        if RELAYOUT.swap(false, Ordering::AcqRel) {
+            if let Some((origin, scale)) = with_app(place_island) {
+                island_win::set_island_rect(island_hwnd, origin.0, origin.1, (WINDOW_W * scale) as i32, (WINDOW_H * scale) as i32);
+            }
+            if !island_win::is_on_screen(settings_hwnd) {
+                center_on_primary(settings_hwnd);
+            }
+            g.gpu.reset_duplication();
+            tucked_cleared = false;
+            with_app(|app| {
+                app.dirty_island = true;
+                app.dirty_settings = true;
+            });
         }
 
         // 1. Cross-process snip reveal handshake (Rustyfiles snip: Win+Shift+S / Dock / --snip)
@@ -1710,7 +1978,7 @@ fn main() {
                 island_win::set_exclude_from_capture(island_hwnd, true);
                 island_win::set_exclude_from_capture(settings_hwnd, true);
                 island_win::dwm_flush_twice();
-                gpu.reset_duplication();
+                g.gpu.reset_duplication();
             }
             rev.notify_resumed();
             continue;
@@ -1735,7 +2003,7 @@ fn main() {
                 island_win::set_exclude_from_capture(settings_hwnd, !ext_revealed);
                 if !ext_revealed {
                     island_win::dwm_flush_twice();
-                    gpu.reset_duplication();
+                    g.gpu.reset_duplication();
                 }
             }
             if ext_revealed {
@@ -1784,14 +2052,13 @@ fn main() {
                             app.dirty_island = true;
                         }
                     }
-                    BgUpdate::Foreground(fg) => {
-                        app.rt.foreground = fg;
+                    BgUpdate::ForegroundFullscreen(fullscreen) => {
                         if app.rt.settings.tuck_in_fullscreen {
-                            if app.rt.foreground.is_fullscreen && app.rt.pose != IslandPose::Tucked {
+                            if fullscreen && app.rt.pose != IslandPose::Tucked {
                                 app.island_ui.fullscreen_tucked = true;
                                 app.rt.pose = IslandPose::Tucked;
                                 app.dirty_island = true;
-                            } else if !app.rt.foreground.is_fullscreen && app.island_ui.fullscreen_tucked {
+                            } else if !fullscreen && app.island_ui.fullscreen_tucked {
                                 app.island_ui.fullscreen_tucked = false;
                                 if !app.island_ui.manually_hidden {
                                     app.rt.pose = IslandPose::Compact;
@@ -1871,6 +2138,7 @@ fn main() {
                                 Instant::now() + dur,
                             ));
                             app.rt.active_toast_tab = Some(crate::state::WidgetTab::Inbox);
+                            app.rt.toast_note = n.id;
                             app.island_ui.last_active_at = Instant::now();
                             if app.rt.pose == IslandPose::Tucked
                                 && !app.island_ui.manually_hidden
@@ -1912,6 +2180,39 @@ fn main() {
                         sync_poller_state(app);
                         app.dirty_island = true;
                         app.dirty_settings = true;
+                    }
+                    BgUpdate::ShelfZipped(dest) => {
+                        app.zipping = false;
+                        app.island_ui.set_feedback(if dest.is_some() { "Zipped" } else { "Zip Failed" });
+                        if let Some(dest) = dest {
+                            hi_win::system::reveal_in_folder(&dest);
+                        }
+                        app.dirty_island = true;
+                    }
+                    BgUpdate::Assist(u) => {
+                        if let tandem::Update::Failed(why) = &u {
+                            gestures::toast(app, "Tandem", why);
+                        }
+                        let asks = app.rt.assist.apply(u);
+                        if asks {
+                            app.island_ui.last_active_at = Instant::now();
+                            if app.rt.pose == IslandPose::Tucked && !app.island_ui.manually_hidden {
+                                app.rt.pose = IslandPose::Compact;
+                            }
+                            app.rt.motion.kick_pulse(30.0, 12.0);
+                        }
+                        app.dirty_island = true;
+                    }
+                    BgUpdate::Wallpaper(rgb) => {
+                        app.rt.settings.wallpaper = Some(rgb);
+                        app.dirty_island = true;
+                        app.dirty_settings = true;
+                    }
+                    BgUpdate::Done(what) => gestures::toast(app, what, ""),
+                    BgUpdate::Watch(path) => {
+                        if let Some(url) = hi_win::windows::page_address(&path) {
+                            gestures::watch_page(app, url);
+                        }
                     }
                     BgUpdate::Ipc(cmd) => handle_ipc(app, cmd),
                     BgUpdate::Tray(act) => handle_tray(app, act),
@@ -1958,6 +2259,9 @@ fn main() {
                 }
                 if app.rt.pose != IslandPose::Tucked {
                     island_win::ensure_topmost(app.island_hwnd);
+                    if let Some(h) = &app.host {
+                        h.raise();
+                    }
                     if app.rt.focus.running
                         || (app.rt.pose == IslandPose::Expanded
                             && matches!(
@@ -1988,7 +2292,7 @@ fn main() {
             let mut cursor_inside = false;
             let mut cursor_in_settings = false;
             if app.island_ui.active_slider.is_none()
-                && app.island_ui.drag_start_y.is_none()
+                && app.island_ui.press.is_none()
                 && let Some((cx_px, cy_px)) = hi_win::system::cursor_pos()
             {
                 if app.settings_open
@@ -1996,22 +2300,24 @@ fn main() {
                 {
                     cursor_in_settings = cx_px >= sl && cx_px <= sr && cy_px >= st && cy_px <= sb;
                 }
-                let (mon_l, mon_t, mon_w, _) = island_win::primary_monitor_rect();
-                let sc = island_win::dpi_scale(app.island_hwnd);
-                let inside = if app.rt.pose == IslandPose::Tucked {
-                    let tw = (260.0 * sc) as i32;
-                    let l = mon_l + (mon_w - tw) / 2;
-                    cx_px >= l && cx_px <= l + tw && cy_px >= mon_t && cy_px <= mon_t + (16.0 * sc) as i32
-                } else {
-                    let (px, py, pw, ph) = app.island_ui.pill_rect;
-                    let win_l = mon_l + (mon_w - (WINDOW_W * sc) as i32) / 2;
-                    let l = win_l + (px * sc) as i32 - 6;
-                    let r = l + (pw * sc) as i32 + 12;
-                    let t = mon_t + (py * sc) as i32 - 4;
-                    let b = t + (ph * sc) as i32 + 10;
-                    cx_px >= l && cx_px <= r && cy_px >= t && cy_px <= b
-                };
+                let (wx, wy) = app.island_ui.place.to_window((cx_px, cy_px));
+                app.island_ui.pointer = Some((wx, wy));
+                let inside = app.island_ui.covers(&app.rt, wx, wy);
                 cursor_inside = inside;
+                app.island_ui.wait_for_leave &= inside;
+                // Ctrl over the island lets the user see and click what is behind it. It lasts a moment
+                // longer than the key, so the click itself does not have to be a Ctrl+click.
+                if !inside || app.island_ui.typing.is_some() {
+                    app.island_ui.peek_until = None;
+                } else if island_win::ctrl_held() {
+                    app.island_ui.peek_until = Some(Instant::now() + PEEK_LINGER);
+                }
+                let peek = app.island_ui.peek_until.is_some_and(|t| Instant::now() < t);
+                let peeking = peek && app.rt.pose != IslandPose::Tucked;
+                if app.island_ui.peeking != peeking {
+                    app.island_ui.peeking = peeking;
+                    app.dirty_island = true;
+                }
                 if !inside && btn_down {
                     app.external_drag = true;
                 } else if !btn_down {
@@ -2023,7 +2329,7 @@ fn main() {
                         .island_ui
                         .hidden_at
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-                    if app.rt.pose == IslandPose::Tucked && wake_ready {
+                    if app.rt.pose == IslandPose::Tucked && wake_ready && !peek && !app.island_ui.wait_for_leave {
                         app.island_ui.manually_hidden = false;
                         app.island_ui.hidden_at = None;
                         island_win::set_visible(app.island_hwnd, true);
@@ -2042,14 +2348,17 @@ fn main() {
                 } else if app.rt.pose == IslandPose::Expanded && app.island_ui.unhovered_at.is_none() {
                     app.island_ui.unhovered_at = Some(Instant::now());
                 }
-            } else if app.island_ui.active_slider.is_some() || app.island_ui.drag_start_y.is_some() {
+            } else if app.island_ui.active_slider.is_some() || app.island_ui.press.is_some() {
                 cursor_inside = true;
             }
 
             // Collapse Expanded -> Compact when clicking outside the island (even if Settings is open) or pressing Esc
             let clicked_outside = btn_edge || (btn_down && !app.prev_lbutton_down);
+            // A live picture stays open while the user works elsewhere
+            let watching = app.rt.screen.source.is_some() && app.rt.active_tab == WidgetTab::Screen;
             if app.rt.pose == IslandPose::Expanded
-                && !app.island_ui.note_editing
+                && !watching
+                && app.island_ui.typing.is_none()
                 && app.island_ui.active_slider.is_none()
                 && ((esc_pressed && !app.settings_open)
                     || (!cursor_inside && !cursor_in_settings && clicked_outside))
@@ -2065,10 +2374,14 @@ fn main() {
                 && !app.island_ui.manually_hidden
                 && !app.island_ui.hovered
                 && !app.settings_open
-                && !app.island_ui.note_editing
+                && !watching
+                && app.island_ui.typing.is_none()
+                && app.island_ui.place.dock.is_none()
             {
                 let delay = Duration::from_secs(app.rt.settings.auto_rehide_secs.clamp(1, 15) as u64);
                 let live_activity = app.rt.active_toast.is_some()
+                    || app.rt.assist.is_active()
+                    || app.rt.drop.is_some()
                     || (app.rt.media.active && app.rt.media.playing)
                     || app.rt.focus.running
                     || app.rt.privacy.mic_in_use
@@ -2089,31 +2402,62 @@ fn main() {
                 }
             }
 
+            // Leaving the Inbox marks what it showed as read, which clears the unread dot and badge
+            let inbox_open = app.rt.pose == IslandPose::Expanded && app.rt.active_tab == WidgetTab::Inbox;
+            if app.inbox_open && !inbox_open && app.rt.inbox.unread_count() > 0 {
+                app.rt.inbox.mark_all_read();
+                app.dirty_island = true;
+            }
+            app.inbox_open = inbox_open;
+
             let dt = app.last_frame.elapsed().as_secs_f32();
             app.last_frame = Instant::now();
             if app.island_ui.step(&mut app.rt, dt) {
                 app.dirty_island = true;
             }
-            if app.settings_open && app.settings_ui.step(&app.rt.settings, dt) {
+            if app.settings_open {
+                if app.settings_ui.step(&app.rt.settings, dt) {
+                    app.dirty_settings = true;
+                }
+                if app.settings_ui.page == crate::settings_ui::SettingsPage::Style {
+                    // The volume samples move with whatever is playing
+                    let peak = app.rt.audio.master_peak;
+                    let bands = if peak > 0.01 { hi_win::spectrum::watch() } else { [0.0; volume::BANDS] };
+                    if app.settings_ui.volume.step(dt, peak, &bands) {
+                        app.dirty_settings = true;
+                    }
+                }
+            }
+
+            if std::mem::take(&mut app.rt.place_changed) | std::mem::take(&mut app.rt.spot_tabs_changed) {
+                gestures::save(app);
                 app.dirty_settings = true;
             }
+            if std::mem::take(&mut app.rt.relayout) {
+                RELAYOUT.store(true, Ordering::Release);
+            }
+            step_screen(app);
 
             let animating = app.island_ui.is_live_animating(&app.rt)
                 || (app.settings_open && !app.settings_ui.is_settled())
                 || app.island_ui.active_slider.is_some()
+                || app.island_ui.press.is_some_and(|p| p.moved)
                 || app.settings_ui.active_slider.is_some()
                 || app.dragging_settings.is_some();
             let tucked = app.rt.pose == IslandPose::Tucked && app.island_ui.is_settled(&app.rt);
             // Cross-process click-through via WS_EX_LAYERED | WS_EX_TRANSPARENT (preserves outer drop shadow & glow)
             let click_through = tucked
                 || app.island_ui.manually_hidden
+                || app.island_ui.peeking
                 || (!cursor_inside
                     && app.island_ui.active_slider.is_none()
-                    && app.island_ui.drag_start_y.is_none());
+                    && app.island_ui.press.is_none());
             if app.last_click_through != Some(click_through) {
                 app.last_click_through = Some(click_through);
                 island_win::set_click_through(app.island_hwnd, click_through);
             }
+            // A strip at the edge is still drawn, but only when it changes
+            let tucked = tucked && app.rt.motion.opacity.value < 0.01;
             (app.quit, animating, tucked, app.dirty_island, app.settings_open && app.dirty_settings)
         })
         .unwrap_or((true, false, true, false, false));
@@ -2122,12 +2466,34 @@ fn main() {
             break;
         }
 
+        // The window follows the island; moved outside the borrow because Windows calls back into it
+        if let Some(origin) = with_app(|app| app.island_ui.place.origin)
+            && window_at != origin
+        {
+            window_at = origin;
+            island_win::move_window(island_hwnd, origin.0, origin.1);
+        }
+        if let Some(path) = with_app(|app| {
+            let path = app.pending_drag_out.take();
+            app.dragging_out = path.is_some();
+            path
+        })
+        .flatten()
+        {
+            hi_win::drag::drag_out(island_hwnd, &[path]);
+            with_app(|app| {
+                app.dragging_out = false;
+                app.island_ui.pressing = false;
+                app.dirty_island = true;
+            });
+        }
+
         let (pending_pick, show_settings, hide_settings, focus_island, want_activatable) = with_app(|app| {
             let pick = app.pending_color_pick.take();
             let show = std::mem::take(&mut app.pending_show_settings);
             let hide = std::mem::take(&mut app.pending_hide_settings);
             let focus = std::mem::take(&mut app.pending_focus_island);
-            let activatable = app.island_ui.note_editing;
+            let activatable = app.island_ui.typing.is_some();
             let changed = if app.last_activatable != activatable {
                 app.last_activatable = activatable;
                 Some(activatable)
@@ -2188,11 +2554,14 @@ fn main() {
         }
 
         // 4. Smart GPU rendering: 0% GPU when tucked/idle, locked VSync when animating
-        let (_, mut desk_updated) = if (!is_tucked || need_settings)
+        // The solid look never samples the desktop, so it skips screen capture entirely
+        let glass = with_app(|a| a.rt.settings.theme == Theme::Glass).unwrap_or(false);
+        let (_, mut desk_updated) = if glass
+            && (!is_tucked || need_settings)
             && (animating || last_desk_poll.elapsed() >= Duration::from_millis(100))
         {
             last_desk_poll = Instant::now();
-            gpu.capture_desktop_status()
+            g.gpu.capture_desktop_status()
         } else {
             (false, false)
         };
@@ -2201,13 +2570,16 @@ fn main() {
         }
 
         let draw_island = !is_tucked && (need_island || desk_updated || animating);
-        let draw_settings = with_app(|a| a.settings_open).unwrap_or(false) && (need_settings || desk_updated);
+        let settings_open = with_app(|a| a.settings_open).unwrap_or(false);
+        let draw_settings = settings_open && (need_settings || desk_updated);
+        let mut device_lost = false;
 
         if draw_island {
             with_app(|app| {
                 let s = &app.rt.settings;
-                let sc = island_win::dpi_scale(app.island_hwnd);
+                let sc = app.island_ui.place.scale();
                 let (px, py, pw, ph) = app.island_ui.pill_rect;
+                let outline = app.island_ui.outline;
                 let look = LookParams {
                     frost: s.frost,
                     tint: s.tint,
@@ -2215,9 +2587,11 @@ fn main() {
                     saturation: s.saturation,
                 };
                 let opts = GlassOptions {
-                    dark: s.dark_mode,
+                    dark: s.is_dark(),
                     scale: sc,
                     radius_css: app.rt.motion.corner_radius.value,
+                    walls: app.island_ui.place.spot.walls(),
+                    border: Palette::border(s),
                     shape: [px * sc, py * sc, pw * sc, ph * sc],
                     notch_factor: app.rt.motion.notch_factor.value,
                     opacity: (app.rt.motion.opacity.value * s.opacity).clamp(0.0, 1.0),
@@ -2226,13 +2600,14 @@ fn main() {
                     } else {
                         Some(Shadow { opacity: 0.26, offset_y_css: 6.0, spread_css: 14.0 })
                     },
-                    silhouette_glow: if s.silhouette_enabled && s.silhouette_intensity > 0.01 {
+                    silhouette_glow: if s.theme == Theme::Glass && s.silhouette_enabled && s.silhouette_intensity > 0.01 {
                         let [r, g, b] = s.silhouette_rgb();
                         Some([r, g, b, s.silhouette_intensity])
                     } else {
                         None
                     },
                     bg_color: if s.active_bg_enabled() { Some(s.active_bg_rgb()) } else { None },
+                    solid: Palette::solid_surface(s),
                     beam_phase: app.island_ui.beam_phase,
                     beam_strength: if app.island_ui.hovered || (app.rt.media.active && app.rt.media.playing) || app.rt.focus.running {
                         0.85
@@ -2240,21 +2615,25 @@ fn main() {
                         0.45
                     },
                 };
-                let font = s.effective_font().to_string();
-                let _ = gpu.render_with_ui(&mut island_surf, &opts, &look, &font, animating, |c| {
-                    app.island_ui.draw(c, &app.rt);
-                });
+                device_lost |= g
+                    .gpu
+                    .render_with_ui(&mut g.island, &opts, &look, outline.as_ref().map(|o| &o[..]), animating, |c| app.island_ui.draw(c, &app.rt))
+                    .is_err();
                 app.dirty_island = false;
             });
             last_present_at = Instant::now();
-        } else if is_tucked && need_island {
+            tucked_cleared = false;
+        } else if is_tucked && need_island && !tucked_cleared {
             // Present one clean transparent frame when entering Tucked so no ghost pixels linger
             with_app(|app| {
                 let opts = GlassOptions { opacity: 0.0, ..Default::default() };
-                let font = app.rt.settings.effective_font().to_string();
-                let _ = gpu.render_with_ui(&mut island_surf, &opts, &LookParams::default(), &font, false, |_| {});
+                device_lost |= g
+                    .gpu
+                    .render_with_ui(&mut g.island, &opts, &LookParams::default(), None, false, |_| {})
+                    .is_err();
                 app.dirty_island = false;
             });
+            tucked_cleared = true;
             last_present_at = Instant::now();
         }
 
@@ -2269,30 +2648,46 @@ fn main() {
                     saturation: s.saturation,
                 };
                 let opts = GlassOptions {
-                    dark: s.dark_mode,
+                    dark: s.is_dark(),
+                    border: Palette::border(s),
                     scale: sc,
-                    radius_css: 18.0,
+                    radius_css: 18.0f32.min(theme::max_radius(s)),
+                    walls: (0.0, 0.0),
                     shape: [0.0, 0.0, SETTINGS_W * sc, SETTINGS_H * sc],
                     notch_factor: 0.0,
                     opacity: 1.0,
                     shadow: None,
                     silhouette_glow: None,
                     bg_color: if s.active_bg_enabled() { Some(s.active_bg_rgb()) } else { None },
+                    solid: Palette::solid_surface(s),
                     beam_phase: app.island_ui.beam_phase,
                     beam_strength: 0.30,
                 };
-                let font = s.effective_font().to_string();
                 let hidden = app.island_ui.manually_hidden || app.rt.pose == IslandPose::Tucked;
-                let _ = gpu.render_with_ui(&mut settings_surf, &opts, &look, &font, false, |c| {
-                    app.settings_ui.draw(c, &app.rt.settings, hidden);
-                });
+                device_lost |= g
+                    .gpu
+                    .render_with_ui(&mut g.settings, &opts, &look, None, false, |c| {
+                        app.settings_ui.draw(c, &app.rt.settings, hidden);
+                    })
+                    .is_err();
                 app.dirty_settings = false;
             });
             last_present_at = Instant::now();
         }
 
-        if !animating {
-            std::thread::sleep(Duration::from_millis(if is_tucked { 60 } else { 33 }));
+        if device_lost {
+            log::warn!("GPU device lost, rebuilding the renderer");
+            gfx = None;
+            continue;
+        }
+
+        // An animating island follows the screen refresh; everything else must sleep
+        if draw_island && animating {
+            island_win::pace_frame(frame_start);
+        } else {
+            let settings_moving = settings_open && animating;
+            let ms = if settings_moving { 8 } else if is_tucked { 60 } else { 33 };
+            std::thread::sleep(Duration::from_millis(ms));
         }
     }
 

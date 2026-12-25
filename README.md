@@ -23,12 +23,12 @@
   <img src="docs/screenshots/dashboard.png" alt="ISLEit Live Dashboard" width="466" />
 </p>
 
-**ISLEit** is a lightweight, single-swapchain native Rust Dynamic Live Dashboard and HyperGlass island companion for Windows (and Rustyfiles add-on), with cross-platform `hi-core` and CI packaging for Windows, macOS, and Linux.
+**ISLEit** is a lightweight, single-swapchain native Rust Dynamic Live Dashboard and HyperGlass island companion for Windows (and Rustyfiles add-on).
 
 ## More Views
 
 <p align="center">
-  <img src="docs/screenshots/compact.png" alt="ISLEit Compact Pill" /><br />
+  <img src="docs/screenshots/compact.png" alt="ISLEit Compact Pill" width="312" /><br />
   <sub>Compact Pill</sub>
 </p>
 
@@ -49,11 +49,16 @@
       <sub>Focus Timer &amp; WASAPI Zen Noise</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/settings.png" alt="ISLEit HyperGlass Style Settings" /><br />
-      <sub>HyperGlass Style Settings</sub>
+      <img src="docs/screenshots/settings.png" alt="ISLEit Style Settings" /><br />
+      <sub>Style Settings</sub>
     </td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/screenshots/screen.png" alt="ISLEit Screen section with apps" width="466" /><br />
+  <sub>Screen</sub>
+</p>
 
 <p align="center">
   <img src="docs/screenshots/about.png" alt="ISLEit About Page" width="460" /><br />
@@ -62,10 +67,18 @@
 
 ## Highlights
 
-- **Unified Native GPU Engine (`hi-glass`)**: Single Direct3D 11 + DirectWrite + DirectComposition swapchain (`3.50 MiB` release binary, zero Direct2D, zero glass-vs-UI frame lag, VSync-locked spring motion, refractive Liquid Glass controls).
+- **Unified Native GPU Engine (`hi-glass`)**: Single Direct3D 11 + DirectWrite + DirectComposition swapchain (about `7.5 MiB` release binary, zero Direct2D, zero glass-vs-UI frame lag, VSync-locked spring motion, refractive Liquid Glass controls).
 - **4 Island Shapes**: **Pill** (floating), **Notch** (bonded flush to top edge), **Slim** (thin top bar), and **Dock** (compact capsule), with **Dock** or **Dots** navigation.
+- **Put It Anywhere**: Drag the island to eight spots on any screen: top, bottom, left, right or a corner, where it bends into an L. A nearby spot pulls at it while you hold it and sucks it in when you let go.
+- **Any Size**: Drag an end to make it shorter or longer; details drop out one by one, down to a dot with the avatar. Drag a corner of the open panel to scale it.
+- **Your Agent's Avatar**: The same portrait as in Tandem. It blinks, looks around, moves its mouth while it talks, and shows when an agent thinks, searches or works.
+- **Tandem**: With the Tandem assistant running, the island shows when it listens, talks or works, and you can type to it, stop it, or answer what its agents ask.
+- **A Real Screen**: The Screen section has a home with YouTube, Netflix, TikTok, Twitch, Spotify and more, plus any page you pin. Pages work right inside the island, and a player's full screen button fills your monitor. It also plays video files and mirrors any open window live.
+- **Six Looks, Five Volume Bars**: Solid, Wallpaper, Outline, Paper, Retro and Glass, with a volume bar that moves with the sound as Tube, Wave, Bars, Pulse or Ripple. Glass-only options (Frost, Tint, Refraction, Saturation, glows) appear when Glass is on.
+- **Drop and Swipe**: Drop files, links or text on the island and choose what to do with them, drag files back out of the Shelf, swipe rows away, and swipe between sections.
+- **Click Behind It**: Press Ctrl over the island to make it see-through, then click whatever is underneath.
 - **Full Visual Customization**: Opacity, Frost, Tint, Refraction, and Saturation sliders, per-mode Background, Big Text, Small Text, Rim Glow, and Text Glow colors (native OS color pickers), plus live Rustyfiles theme & font sync.
-- **Live Small-Screen Dashboard**: `Live`, `Media` (SMTC + live spectrum), `Battery` (BatTray peripherals + discharge sparklines), `Focus` (Pomodoro ring + WASAPI Zen noise + dim overlay), `Mixer` (Master + per-app WASAPI), `Shelf` (drag-and-drop + Quick Zip), `Clips`, `Notes`, `Inbox` (standalone OS notification capture), `Add-ons`, and `Clock` (12h/24h + customizable World Clocks).
+- **Live Small-Screen Dashboard**: `Live`, `Media` (SMTC + live spectrum), `Battery` (BatTray peripherals + discharge sparklines), `Focus` (Pomodoro ring + WASAPI Zen noise + dim overlay), `Mixer` (Master + per-app WASAPI), `Shelf` (drag-and-drop + Quick Zip), `Clips`, `Notes`, `Inbox` (standalone OS notification capture; a click opens the notification's link or the app that sent it), `Add-ons`, and `Clock` (12h/24h + customizable World Clocks), plus `Tandem` and `Screen`.
 - **Effortless App & Plugin Integration**: Built-in **BatTray** peripheral battery bridge, auto-discovery of Rustyfiles add-ons (`CLACKit`, `HyperDownload`, `HyperSnip`, `HyperTask`), one-line CLI push flags (`--toast`, `--push`, `--clear`), and local JSON-RPC 2.0 API. See [docs/INTEGRATION.md](docs/INTEGRATION.md).
 - **Screenshot-Safe**: Participates in Rustyfiles' cross-process reveal handshake (`Local\rustyfiles.glass.reveal.v1`) and detects Windows Snipping Tool / `Win+Shift+S` / PrintScreen / ShareX.
 
@@ -73,7 +86,7 @@
 
 Grab the latest release from [GitHub Releases](https://github.com/jokwa135/isleit/releases):
 
-- **Windows (x64)**: Run `ISLEit-Setup-0.2.4-x64.exe` or download `isleit-0.2.4-win-x64.zip` (extract and run `isleit.exe`, or run `install.ps1` to install into `%LOCALAPPDATA%\Programs\ISLEit`, create a Start Menu shortcut, and sync the Rustyfiles add-on slot if present).
+- **Windows (x64)**: Run `ISLEit-Setup-0.3.0-x64.exe` or download `isleit-0.3.0-win-x64.zip` (extract and run `isleit.exe`, or run `install.ps1` to install into `%LOCALAPPDATA%\Programs\ISLEit`, create a Start Menu shortcut, and sync the Rustyfiles add-on slot if present).
 
 ## Building & Testing
 

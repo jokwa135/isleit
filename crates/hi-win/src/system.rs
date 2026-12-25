@@ -1,12 +1,12 @@
 //! System pulse (CPU, RAM, Battery), fullscreen/foreground app detection for smart tucking,
-//! shell open / DirectLook preview, and Zen click-through screen dim overlay.
+//! shell open, and Zen click-through screen dim overlay.
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::path::Path;
 use std::sync::{Mutex, Once};
 
-use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, ERROR_FILE_NOT_FOUND, FILETIME, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow,
@@ -35,13 +35,6 @@ pub struct SystemPulse {
     pub ram_percent: u8,
     pub battery_percent: Option<u8>,
     pub charging: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ForegroundInfo {
-    pub hwnd: isize,
-    pub process_name: String,
-    pub is_fullscreen: bool,
 }
 
 static PREV_CPU: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
@@ -101,12 +94,12 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
-/// Checks the foreground window and detects whether a fullscreen app or game is active.
-pub fn poll_foreground(ignore_hwnd: isize) -> ForegroundInfo {
+/// Returns true when a fullscreen app or game owns the foreground on the primary monitor.
+pub fn is_foreground_fullscreen(ignore_hwnd: isize) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() || fg.0 as isize == ignore_hwnd {
-            return ForegroundInfo::default();
+            return false;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
@@ -193,11 +186,7 @@ pub fn poll_foreground(ignore_hwnd: isize) -> ForegroundInfo {
             }
         }
 
-        ForegroundInfo {
-            hwnd: fg.0 as isize,
-            process_name: proc_name,
-            is_fullscreen,
-        }
+        is_fullscreen
     }
 }
 
@@ -344,6 +333,32 @@ pub fn reveal_in_folder(path: &Path) {
     }
 }
 
+/// Whether Windows' "Show animations" setting is on.
+pub fn animations_on() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut on = windows_core::BOOL(1);
+    let asked = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    };
+    asked.is_err() || on.as_bool()
+}
+
+/// Lets the user pick a video. Call it on a thread of its own.
+pub fn pick_video(owner: isize) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Videos"), pszSpec: w!("*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.ogv") }]);
+        dialog.Show(Some(HWND(owner as *mut _))).ok()?;
+        let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        path.map(Into::into)
+    }
+}
+
 /// Returns `true` when Windows is configured for Dark Mode apps.
 pub fn system_prefers_dark() -> bool {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -423,6 +438,23 @@ pub fn launch_command(cmd: &str) {
         });
 }
 
+/// Returns true when a "start with Windows" entry exists (set here or by the installer).
+pub fn starts_with_windows() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            w!("ISLEit"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        )
+        .is_ok()
+    }
+}
+
 /// Enables or disables starting ISLEit automatically with Windows (HKCU Run).
 pub fn set_start_with_windows(enable: bool) -> bool {
     use windows::Win32::System::Registry::{
@@ -463,7 +495,9 @@ pub fn set_start_with_windows(enable: bool) -> bool {
                 false
             }
         } else {
-            RegDeleteValueW(hkey, PCWSTR(name.as_ptr())).is_ok()
+            // Already absent counts as disabled
+            let res = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+            res.is_ok() || res == ERROR_FILE_NOT_FOUND
         };
         let _ = RegCloseKey(hkey);
         ok
@@ -561,6 +595,20 @@ impl Drop for ZenDimOverlay {
             unsafe {
                 let _ = DestroyWindow(HWND(self.hwnd as *mut _));
             }
+        }
+    }
+}
+
+/// Claims `name` for this process until it exits. False when another process already holds it.
+pub fn claim_single_instance(name: &str) -> bool {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let wide: Vec<u16> = format!("Local\\{name}").encode_utf16().chain([0]).collect();
+    unsafe {
+        // The handle stays open on purpose: Windows frees the name when the process ends
+        match CreateMutexW(None, false, windows::core::PCWSTR(wide.as_ptr())) {
+            Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
+            Err(_) => true,
         }
     }
 }

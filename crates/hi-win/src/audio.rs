@@ -1,5 +1,5 @@
 //! Windows Core Audio (WASAPI): master volume/mute, per-app session mixer,
-//! microphone mute, output device listing, and real-time Zen ambient noise synth
+//! microphone mute, and real-time Zen ambient noise synth
 //! (White, Pink, Brown noise).
 
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -10,28 +10,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use hi_core::settings::AmbientNoise;
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient,
+    AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient,
     IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
     MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows_core::Interface;
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AudioDevice {
-    pub id: String,
-    pub name: String,
-    pub is_default: bool,
-}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppVolumeSession {
@@ -47,9 +39,7 @@ pub struct AudioSnapshot {
     pub master_volume: f32,
     pub master_muted: bool,
     pub master_peak: f32,
-    pub mic_volume: f32,
     pub mic_muted: bool,
-    pub devices: Vec<AudioDevice>,
     pub app_sessions: Vec<AppVolumeSession>,
 }
 
@@ -132,12 +122,7 @@ pub fn poll_audio() -> AudioSnapshot {
     let mut snap = AudioSnapshot::default();
     with_enumerator(|enumerator| unsafe {
         // Default render endpoint (master volume + per-app mixer)
-        let mut default_id = String::new();
         if let Ok(render) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
-            if let Ok(id_pw) = render.GetId() {
-                default_id = id_pw.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(id_pw.0 as *const _));
-            }
             if let Ok(vol) = render.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
                 snap.master_volume = vol.GetMasterVolumeLevelScalar().unwrap_or(0.5);
                 snap.master_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
@@ -181,38 +166,7 @@ pub fn poll_audio() -> AudioSnapshot {
         if let Ok(cap) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)
             && let Ok(vol) = cap.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
         {
-            snap.mic_volume = vol.GetMasterVolumeLevelScalar().unwrap_or(1.0);
             snap.mic_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-        }
-
-        // Active output devices
-        if let Ok(col) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-            && let Ok(count) = col.GetCount()
-        {
-            for idx in 0..count {
-                let Ok(dev) = col.Item(idx) else { continue };
-                let id = if let Ok(p) = dev.GetId() {
-                    let s = p.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(p.0 as *const _));
-                    s
-                } else {
-                    String::new()
-                };
-                let mut name = String::from("Audio Output");
-                if let Ok(store) = dev.OpenPropertyStore(STGM_READ)
-                    && let Ok(prop) = store.GetValue(&PKEY_Device_FriendlyName)
-                {
-                    let s = prop.to_string();
-                    if !s.is_empty() {
-                        name = s;
-                    }
-                }
-                snap.devices.push(AudioDevice {
-                    is_default: !default_id.is_empty() && id == default_id,
-                    id,
-                    name,
-                });
-            }
         }
         Some(())
     });
@@ -379,6 +333,23 @@ fn xorshift64(state: &mut u64) -> f32 {
     ((x >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
 }
 
+/// Starts a shared-mode stream on the default output device:
+/// `(client, render, buffer frames, channels, bits per sample)`.
+unsafe fn open_render_stream() -> Option<(IAudioClient, IAudioRenderClient, u32, usize, u16)> {
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    let client = dev.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?;
+    let mix_ptr = client.GetMixFormat().ok()?;
+    let mix: WAVEFORMATEX = *mix_ptr;
+    let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix_ptr, None);
+    CoTaskMemFree(Some(mix_ptr as *const _));
+    init.ok()?;
+    let frames = client.GetBufferSize().ok()?;
+    let render = client.GetService::<IAudioRenderClient>().ok()?;
+    client.Start().ok()?;
+    Some((client, render, frames, mix.nChannels.max(1) as usize, mix.wBitsPerSample))
+}
+
 fn synth_thread(kind: Arc<AtomicU32>, volume_bits: Arc<AtomicU32>, stop: Arc<AtomicBool>) {
     ensure_com();
     let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -391,44 +362,16 @@ fn synth_thread(kind: Arc<AtomicU32>, volume_bits: Arc<AtomicU32>, stop: Arc<Ato
             continue;
         }
         unsafe {
-            let Ok(en): Result<IMMDeviceEnumerator, _> =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            else {
+            let Some((client, render, buf_frames, channels, bits)) = open_render_stream() else {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             };
-            let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eConsole) else {
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
-            };
-            let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
-            };
-            let Ok(mix_ptr) = client.GetMixFormat() else {
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
-            };
-            let mix: WAVEFORMATEX = *mix_ptr;
-            let channels = mix.nChannels.max(1) as usize;
-            let bits = mix.wBitsPerSample;
-
-            let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix_ptr, None);
-            CoTaskMemFree(Some(mix_ptr as *const _));
-            if init_res.is_err() {
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
-            }
-            let Ok(buf_frames) = client.GetBufferSize() else { continue };
-            let Ok(render) = client.GetService::<IAudioRenderClient>() else { continue };
-            if client.Start().is_err() {
-                continue;
-            }
 
             while !stop.load(Ordering::Relaxed) && kind.load(Ordering::Relaxed) != 0 {
                 let k = kind.load(Ordering::Relaxed);
                 let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed)) * 0.18;
-                let padding = client.GetCurrentPadding().unwrap_or(buf_frames);
+                // Fails once the device is unplugged: reopen on the current default device
+                let Ok(padding) = client.GetCurrentPadding() else { break };
                 let avail = buf_frames.saturating_sub(padding);
                 if avail > 0
                     && let Ok(ptr) = render.GetBuffer(avail)

@@ -1,9 +1,13 @@
 //! Settings, Rustyfiles HyperGlass theme sync, and world clock definitions.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use jiff::tz::{Offset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
+
+use crate::dock::Spot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,12 +41,67 @@ impl IslandShape {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Overall look. All but Glass are flat and opaque.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TuckRule {
-    Never,
-    FullscreenOnly,
-    Always,
+pub enum Theme {
+    #[default]
+    Solid,
+    Glass,
+    /// Dark or light surface in the main color of the desktop picture.
+    Wallpaper,
+    Outline,
+    Paper,
+    Retro,
+}
+
+impl Theme {
+    pub const ALL: [Self; 6] = [Self::Solid, Self::Wallpaper, Self::Outline, Self::Paper, Self::Retro, Self::Glass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Glass => "Glass",
+            Self::Wallpaper => "Wallpaper",
+            Self::Outline => "Outline",
+            Self::Paper => "Paper",
+            Self::Retro => "Retro",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// How the volume bar moves with the sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeStyle {
+    #[default]
+    Tube,
+    Wave,
+    Bars,
+    Pulse,
+    Ripple,
+}
+
+impl VolumeStyle {
+    pub const ALL: [Self; 5] = [Self::Tube, Self::Wave, Self::Bars, Self::Pulse, Self::Ripple];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tube => "Tube",
+            Self::Wave => "Wave",
+            Self::Bars => "Bars",
+            Self::Pulse => "Pulse",
+            Self::Ripple => "Ripple",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.label().eq_ignore_ascii_case(s.trim()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,27 +140,43 @@ impl NavStyle {
     }
 }
 
-pub const WORLD_CLOCK_PRESETS: &[(&str, &str, i32)] = &[
-    ("Manila", "PHT", 8 * 60),
-    ("London", "UTC", 0),
-    ("NYC", "EST", -5 * 60),
-    ("Tokyo", "JST", 9 * 60),
-    ("LA", "PST", -8 * 60),
-    ("Chicago", "CST", -6 * 60),
-    ("Paris", "CET", 60),
-    ("Dubai", "GST", 4 * 60),
-    ("Singapore", "SGT", 8 * 60),
-    ("Seoul", "KST", 9 * 60),
-    ("Sydney", "AEST", 10 * 60),
-    ("UTC", "UTC", 0),
+/// `(label, abbreviation, standard UTC offset in minutes, IANA time zone)`.
+pub const WORLD_CLOCK_PRESETS: &[(&str, &str, i32, &str)] = &[
+    ("Manila", "PHT", 8 * 60, "Asia/Manila"),
+    ("London", "UTC", 0, "Europe/London"),
+    ("NYC", "EST", -5 * 60, "America/New_York"),
+    ("Tokyo", "JST", 9 * 60, "Asia/Tokyo"),
+    ("LA", "PST", -8 * 60, "America/Los_Angeles"),
+    ("Chicago", "CST", -6 * 60, "America/Chicago"),
+    ("Paris", "CET", 60, "Europe/Paris"),
+    ("Dubai", "GST", 4 * 60, "Asia/Dubai"),
+    ("Singapore", "SGT", 8 * 60, "Asia/Singapore"),
+    ("Seoul", "KST", 9 * 60, "Asia/Seoul"),
+    ("Sydney", "AEST", 10 * 60, "Australia/Sydney"),
+    ("UTC", "UTC", 0, "UTC"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldClockZone {
     pub label: String,
     pub abbr: String,
-    /// Offset from UTC in minutes (e.g. +480 for Manila/Singapore, -300 for New York EST).
+    /// Offset from UTC in minutes, used only when `label` is not a known preset city.
     pub offset_minutes: i32,
+}
+
+impl WorldClockZone {
+    /// Wall-clock time in this zone, with daylight saving applied for preset cities.
+    pub fn time_at(&self, now: Timestamp) -> ZonedDateTime {
+        let tz = WORLD_CLOCK_PRESETS
+            .iter()
+            .find(|(label, ..)| label.eq_ignore_ascii_case(&self.label))
+            .and_then(|(.., name)| TimeZone::get(name).ok())
+            .unwrap_or_else(|| {
+                let offset = Offset::from_seconds(self.offset_minutes.saturating_mul(60));
+                TimeZone::fixed(offset.unwrap_or(Offset::UTC))
+            });
+        now.to_zoned_datetime(tz)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,26 +211,60 @@ fn default_true() -> bool {
     true
 }
 
+pub const SIDE_LEN: f32 = 98.0;
+pub const ARMS: (f32, f32) = (110.0, 98.0);
+/// Shortest the island gets: a round dot with the avatar in it.
+pub const MIN_LEN: f32 = 38.0;
+pub const MAX_LEN: f32 = 380.0;
+pub const MAX_SIDE: f32 = 190.0;
+/// Smallest and largest size of the open panel.
+pub const PANEL_ZOOM: (f32, f32) = (0.8, 1.5);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub theme: Theme,
     pub shape: IslandShape,
     #[serde(default)]
     pub nav_style: NavStyle,
     #[serde(default)]
     pub clock_12h: bool,
-    pub allow_drag_reshape: bool,
+    pub volume_style: VolumeStyle,
+
+    // Place and size, changed by dragging
+    pub spot: Spot,
+    /// Device name of the island's screen; empty or gone means the main one.
+    pub screen: String,
+    pub drag_to_move: bool,
+    /// Length along the top or bottom; 0 fits what is shown.
+    pub compact_len: f32,
+    /// Length on the left or right.
+    pub side_len: f32,
+    /// Arm lengths in a corner, along the top or bottom and along the side.
+    pub arms: (f32, f32),
+    pub panel_zoom: f32,
+    /// Section last used at each spot, shown again when the island returns there.
+    pub spot_tabs: BTreeMap<String, String>,
+
+    /// The agent's avatar.
+    pub face: bool,
+    pub tandem: bool,
+    /// Full path of Tandem's howl.exe when it is not in its usual place.
+    pub tandem_exe: String,
+    /// Leaves a thin strip at the edge when the island hides.
+    pub peek_strip: bool,
+    /// Folder for the Screen section's web cache and sign-ins; empty keeps it with the other data.
+    pub web_cache_dir: String,
+    /// Pages pinned to the Screen section's home.
+    pub screen_sites: Vec<String>,
+
     pub auto_hide: bool,
     pub tuck_in_fullscreen: bool,
     pub start_with_windows: bool,
-    pub hover_to_show_ms: u32,
     pub auto_rehide_secs: u32,
-    pub per_app_tuck: HashMap<String, TuckRule>,
 
     // HyperGlass look (auto-synced with Rustyfiles when `sync_rustyfiles_glass` is true)
     pub sync_rustyfiles_glass: bool,
-    pub glass_enabled: bool,
-    pub adaptive_tone: bool,
     pub dark_mode: bool,
     pub frost: f32,
     pub tint: f32,
@@ -193,17 +302,21 @@ pub struct Settings {
     // Widgets & Plugins
     pub enabled_widgets: Vec<String>,
     pub widgets_migrated: bool,
+    /// Sections this settings file has already been offered.
+    pub known_widgets: Vec<String>,
     pub plugins: Vec<PluginEntry>,
     pub world_clocks: Vec<WorldClockZone>,
     pub max_clipboard_items: usize,
     pub max_inbox_items: usize,
-    pub show_system_pulse: bool,
 
     // Synced live from Rustyfiles (not persisted into ISLEit's settings.json)
     #[serde(skip)]
     pub synced_font: Option<String>,
     #[serde(skip)]
     pub synced_theme: Option<SyncedTheme>,
+    /// Main color of the desktop picture.
+    #[serde(skip)]
+    pub wallpaper: Option<[f32; 3]>,
 }
 
 /// Theme colors mirrored live from Rustyfiles' active `theme.toml` (e.g. `rafo-ember`).
@@ -211,7 +324,6 @@ pub struct Settings {
 pub struct SyncedTheme {
     pub window_bg: Option<u32>,
     pub sidebar_bg: Option<u32>,
-    pub content_bg: Option<u32>,
     pub card_bg: Option<u32>,
     pub tile_bg: Option<u32>,
     pub tile_hover: Option<u32>,
@@ -231,20 +343,34 @@ pub struct SyncedTheme {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme: Theme::Solid,
             shape: IslandShape::Floating,
             nav_style: NavStyle::Dots,
             clock_12h: false,
-            allow_drag_reshape: true,
+            volume_style: VolumeStyle::Tube,
+
+            spot: Spot::Top,
+            screen: String::new(),
+            drag_to_move: true,
+            compact_len: 0.0,
+            side_len: SIDE_LEN,
+            arms: ARMS,
+            panel_zoom: 1.0,
+            spot_tabs: BTreeMap::new(),
+
+            face: true,
+            tandem: true,
+            tandem_exe: String::new(),
+            peek_strip: true,
+            web_cache_dir: String::new(),
+            screen_sites: Vec::new(),
+
             auto_hide: false,
             tuck_in_fullscreen: true,
             start_with_windows: false,
-            hover_to_show_ms: 180,
             auto_rehide_secs: 8,
-            per_app_tuck: HashMap::new(),
 
             sync_rustyfiles_glass: true,
-            glass_enabled: true,
-            adaptive_tone: true,
             dark_mode: true,
             frost: 0.52,
             tint: 0.50,
@@ -292,6 +418,7 @@ impl Default for Settings {
                 "clock".into(),
             ],
             widgets_migrated: false,
+            known_widgets: Vec::new(),
             plugins: Vec::new(),
             world_clocks: vec![
                 WorldClockZone {
@@ -317,9 +444,9 @@ impl Default for Settings {
             ],
             max_clipboard_items: 120,
             max_inbox_items: 150,
-            show_system_pulse: true,
             synced_font: None,
             synced_theme: None,
+            wallpaper: None,
         }
     }
 }
@@ -384,81 +511,79 @@ impl Settings {
     }
 
     pub fn load_plugins_folder(&mut self, data_dir: &Path) {
+        // Current Rustyfiles add-ons first, then the legacy folder
+        let addon_roots: Vec<PathBuf> = dirs::data_local_dir()
+            .map(|d| vec![d.join("rustyfiles-addons"), d.join("rustyfiles").join("addons")])
+            .unwrap_or_default();
+        self.load_plugins_from(&data_dir.join("plugins"), &addon_roots);
+    }
+
+    fn load_plugins_from(&mut self, plugins_dir: &Path, addon_roots: &[PathBuf]) {
         use std::collections::HashSet;
 
         let mut seen_file_plugins: HashSet<String> = HashSet::new();
         let mut seen_addons: HashSet<String> = HashSet::new();
 
-        // 1. Load drop-in manifests from `%LOCALAPPDATA%\isleit\plugins\*.json`
-        let dir = data_dir.join("plugins");
-        if let Ok(rd) = std::fs::read_dir(&dir) {
+        // 1. Drop-in manifests from `%LOCALAPPDATA%\isleit\plugins\*.json`
+        if let Ok(rd) = std::fs::read_dir(plugins_dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
                     && let Ok(bytes) = std::fs::read(&path)
                     && let Ok(mut plugin) = serde_json::from_slice::<PluginEntry>(&bytes)
+                    && !is_own_id(&plugin.id)
                 {
-                    if plugin.id.eq_ignore_ascii_case("isleit") || plugin.id.eq_ignore_ascii_case("hyperisle") {
-                        continue;
-                    }
                     if plugin.source.is_empty() {
                         plugin.source = "plugin".into();
                     }
                     seen_file_plugins.insert(plugin.id.to_ascii_lowercase());
-                    if let Some(existing) = self.plugins.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&plugin.id)) {
-                        let was_enabled = existing.enabled;
-                        *existing = plugin;
-                        existing.enabled = was_enabled;
-                    } else {
-                        self.plugins.push(plugin);
-                    }
+                    self.upsert_plugin(plugin);
                 }
             }
         }
 
-        // 2. Auto-discover Rustyfiles add-ons in `%LOCALAPPDATA%\rustyfiles-addons\*`
-        if let Some(addons_dir) = dirs::data_local_dir().map(|d| d.join("rustyfiles-addons"))
-            && let Ok(rd) = std::fs::read_dir(&addons_dir)
-        {
+        // 2. Installed Rustyfiles add-ons: a shipped `isleit-plugin.json`, else the add-on's exe
+        for root in addon_roots {
+            let Ok(rd) = std::fs::read_dir(root) else { continue };
             for entry in rd.flatten() {
                 let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
                 let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 let id = folder_name.to_ascii_lowercase();
-                if id == "isleit" || id == "hyperisle" || id == "logos" {
+                if !path.is_dir() || is_own_id(&id) || id == "logos" || seen_addons.contains(&id) {
                     continue;
                 }
-                let mut exe = String::new();
-                let inst_path = path.join("installed.json");
-                if let Ok(bytes) = std::fs::read(&inst_path)
-                    && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                {
-                    let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("");
-                    let bin = val.get("exe").and_then(|v| v.as_str()).unwrap_or("");
-                    if !ver.is_empty() && !bin.is_empty() {
-                        let cand = path.join(ver).join(bin);
-                        if cand.is_file() {
-                            exe = cand.to_string_lossy().into_owned();
-                        }
+                let installed = std::fs::read(path.join("installed.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .unwrap_or_default();
+                let field = |key: &str| installed.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                let version_dir = path.join(field("version"));
+
+                if let Some(plugin) = read_addon_manifest(&version_dir).or_else(|| read_addon_manifest(&path)) {
+                    if !is_own_id(&plugin.id) {
+                        seen_addons.insert(id);
+                        seen_addons.insert(plugin.id.to_ascii_lowercase());
+                        self.upsert_plugin(plugin);
                     }
-                }
-                if exe.is_empty() {
-                    exe = find_first_exe(&path, 0).unwrap_or_default();
-                }
-                if exe.is_empty() {
                     continue;
                 }
-                let (pretty_name, default_accent) = addon_display_meta(&id, folder_name);
+
+                let listed = version_dir.join(field("exe"));
+                let exe = if listed.is_file() {
+                    Some(listed.to_string_lossy().into_owned())
+                } else {
+                    find_first_exe(&path, 0)
+                };
+                let Some(exe) = exe else { continue };
+                let (name, accent) = addon_display_meta(&id, folder_name);
                 seen_addons.insert(id.clone());
                 if let Some(existing) = self.plugins.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&id)) {
-                    existing.name = pretty_name;
+                    existing.name = name;
                     existing.command = exe;
                     if existing.accent.is_none() {
-                        existing.accent = default_accent;
+                        existing.accent = accent;
                     }
                     if existing.source.is_empty() {
                         existing.source = "addon".into();
@@ -466,12 +591,12 @@ impl Settings {
                 } else {
                     self.plugins.push(PluginEntry {
                         id,
-                        name: pretty_name,
+                        name,
                         description: String::new(),
                         command: exe,
                         poll_command: String::new(),
-                        poll_secs: 5,
-                        accent: default_accent,
+                        poll_secs: default_poll_secs(),
+                        accent,
                         source: "addon".into(),
                         enabled: true,
                     });
@@ -479,69 +604,10 @@ impl Settings {
             }
         }
 
-        // 3. Auto-discover legacy Rustyfiles add-ons in `%LOCALAPPDATA%\rustyfiles\addons\*` (only if manifest or .exe exists)
-        if let Some(addons_dir) = dirs::data_local_dir().map(|d| d.join("rustyfiles").join("addons"))
-            && let Ok(rd) = std::fs::read_dir(&addons_dir)
-        {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let id = folder_name.to_ascii_lowercase();
-                if id == "isleit" || id == "hyperisle" || seen_addons.contains(&id) {
-                    continue;
-                }
-                let manifest = path.join("isleit-plugin.json");
-                if let Ok(bytes) = std::fs::read(&manifest)
-                    && let Ok(mut plugin) = serde_json::from_slice::<PluginEntry>(&bytes)
-                {
-                    if plugin.source.is_empty() {
-                        plugin.source = "addon".into();
-                    }
-                    seen_addons.insert(plugin.id.to_ascii_lowercase());
-                    if let Some(existing) = self.plugins.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&plugin.id)) {
-                        let was_enabled = existing.enabled;
-                        *existing = plugin;
-                        existing.enabled = was_enabled;
-                    } else {
-                        self.plugins.push(plugin);
-                    }
-                    continue;
-                }
-                if let Some(exe) = find_first_exe(&path, 0) {
-                    let (pretty_name, default_accent) = addon_display_meta(&id, folder_name);
-                    seen_addons.insert(id.clone());
-                    if let Some(existing) = self.plugins.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&id)) {
-                        existing.name = pretty_name;
-                        existing.command = exe;
-                        if existing.accent.is_none() {
-                            existing.accent = default_accent;
-                        }
-                    } else {
-                        self.plugins.push(PluginEntry {
-                            id,
-                            name: pretty_name,
-                            description: String::new(),
-                            command: exe,
-                            poll_command: String::new(),
-                            poll_secs: 5,
-                            accent: default_accent,
-                            source: "addon".into(),
-                            enabled: true,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Remove deleted drop-in manifests and stale empty addon placeholders
+        // Remove deleted drop-in manifests and stale empty add-on entries
         self.plugins.retain(|p| {
             let key = p.id.to_ascii_lowercase();
-            if key == "isleit" || key == "hyperisle" {
+            if is_own_id(&key) {
                 return false;
             }
             if p.source == "plugin" {
@@ -554,26 +620,22 @@ impl Settings {
         });
     }
 
+    /// Adds or replaces a plugin, keeping the user's on/off choice.
+    fn upsert_plugin(&mut self, plugin: PluginEntry) {
+        if let Some(existing) = self.plugins.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&plugin.id)) {
+            let enabled = existing.enabled;
+            *existing = plugin;
+            existing.enabled = enabled;
+        } else {
+            self.plugins.push(plugin);
+        }
+    }
+
     pub fn effective_font(&self) -> &str {
         self.synced_font
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Segoe UI Variable Text")
-    }
-
-    /// Parses `bg_color` (`#RRGGBB`) into normalized `[r, g, b]` floats.
-    pub fn bg_rgb(&self) -> [f32; 3] {
-        parse_rgb_f32(&self.bg_color)
-    }
-
-    /// Parses `big_text_color` (`#RRGGBB`) into normalized `[r, g, b]` floats.
-    pub fn big_text_rgb(&self) -> [f32; 3] {
-        parse_rgb_f32(&self.big_text_color)
-    }
-
-    /// Parses `small_text_color` (`#RRGGBB`) into normalized `[r, g, b]` floats.
-    pub fn small_text_rgb(&self) -> [f32; 3] {
-        parse_rgb_f32(&self.small_text_color)
     }
 
     /// Parses `silhouette_color` (`#RRGGBB`) into normalized `[r, g, b]` floats.
@@ -586,7 +648,23 @@ impl Settings {
         parse_rgb_f32(&self.font_glow_color)
     }
 
+    /// Whether the look follows the user's own colors; the others bring their own.
+    pub fn takes_colors(&self) -> bool {
+        matches!(self.theme, Theme::Solid | Theme::Glass | Theme::Outline)
+    }
+
+    pub fn is_dark(&self) -> bool {
+        match self.theme {
+            Theme::Paper => false,
+            Theme::Retro => true,
+            _ => self.dark_mode,
+        }
+    }
+
     pub fn active_bg_enabled(&self) -> bool {
+        if !self.takes_colors() {
+            return false;
+        }
         if self.dark_mode { self.bg_color_enabled } else { self.light_bg_color_enabled }
     }
 
@@ -599,6 +677,9 @@ impl Settings {
     }
 
     pub fn active_big_text_enabled(&self) -> bool {
+        if !self.takes_colors() {
+            return false;
+        }
         if self.dark_mode { self.big_text_color_enabled } else { self.light_big_text_color_enabled }
     }
 
@@ -611,6 +692,9 @@ impl Settings {
     }
 
     pub fn active_small_text_enabled(&self) -> bool {
+        if !self.takes_colors() {
+            return false;
+        }
         if self.dark_mode { self.small_text_color_enabled } else { self.light_small_text_color_enabled }
     }
 
@@ -676,16 +760,9 @@ impl Settings {
         }
     }
 
-    pub fn load(data_dir: &Path) -> Self {
-        Self::load_with_system_dark(data_dir, true)
-    }
-
     pub fn load_with_system_dark(data_dir: &Path, system_dark: bool) -> Self {
         let path = data_dir.join("settings.json");
-        let mut s: Self = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut s = read_settings_file(&path);
         // One-time migration for older widget lists; once migrated, user widget disables persist.
         if !s.widgets_migrated && !s.enabled_widgets.is_empty() {
             if !s.enabled_widgets.iter().any(|w| w.eq_ignore_ascii_case("live")) {
@@ -700,13 +777,27 @@ impl Settings {
             }
             s.widgets_migrated = true;
         }
+        // Sections added later start out on
+        for key in ["tandem", "screen"] {
+            if !s.known_widgets.iter().any(|w| w == key) {
+                s.known_widgets.push(key.into());
+                if !s.enabled_widgets.is_empty() && !s.is_widget_enabled(key) {
+                    s.enabled_widgets.push(key.into());
+                }
+            }
+        }
+        // A hand-edited size must not leave the island too small to grab or larger than its window
+        let len = |v: f32, max: f32, normal: f32| if v.is_finite() { v.clamp(MIN_LEN, max) } else { normal };
+        s.compact_len = if s.compact_len > 0.0 { len(s.compact_len, MAX_LEN, 0.0) } else { 0.0 };
+        s.side_len = len(s.side_len, MAX_SIDE, SIDE_LEN);
+        s.arms = (len(s.arms.0, MAX_SIDE, ARMS.0), len(s.arms.1, MAX_SIDE, ARMS.1));
+        s.panel_zoom = if s.panel_zoom.is_finite() { s.panel_zoom.clamp(PANEL_ZOOM.0, PANEL_ZOOM.1) } else { 1.0 };
         if s.sync_rustyfiles_glass {
             s.sync_rustyfiles_glass_values(true, system_dark);
         } else {
             s.reload_rustyfiles_theme_with_system(false, system_dark);
         }
         s.load_plugins_folder(data_dir);
-        s.plugins.retain(|p| !p.id.eq_ignore_ascii_case("isleit") && !p.id.eq_ignore_ascii_case("hyperisle"));
         for p in &mut s.plugins {
             if p.id.eq_ignore_ascii_case("hyperclack") || p.name.eq_ignore_ascii_case("HyperClack") {
                 p.name = "CLACKit".into();
@@ -722,17 +813,6 @@ impl Settings {
         let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, path)
-    }
-
-    /// Reads Rustyfiles' `settings.toml` and active `theme.toml` to mirror font and palette colors.
-    pub fn apply_rustyfiles_theme_and_font(&mut self) -> bool {
-        self.reload_rustyfiles_theme(true)
-    }
-
-    /// Reloads Rustyfiles' `theme.toml` and `font`, optionally respecting Rustyfiles' `theme` mode.
-    /// Pass `respect_rf_mode = false` after the user manually toggles Dark Mode in Settings.
-    pub fn reload_rustyfiles_theme(&mut self, respect_rf_mode: bool) -> bool {
-        self.reload_rustyfiles_theme_with_system(respect_rf_mode, true)
     }
 
     /// Reloads Rustyfiles' `theme.toml` and `font` with explicit OS dark-mode resolution for `theme = "system"`.
@@ -806,11 +886,6 @@ impl Settings {
         changed
     }
 
-    /// Reads Rustyfiles' `settings.toml` if present and mirrors its HyperGlass look values.
-    pub fn apply_rustyfiles_glass_sync(&mut self) -> bool {
-        self.sync_rustyfiles_glass_values(true, true)
-    }
-
     /// Syncs Rustyfiles' theme, font, and HyperGlass sliders (`hg_*`).
     pub fn sync_rustyfiles_glass_values(&mut self, respect_rf_mode: bool, system_dark: bool) -> bool {
         let mut changed = self.reload_rustyfiles_theme_with_system(respect_rf_mode, system_dark);
@@ -873,6 +948,53 @@ impl Settings {
         }
         changed
     }
+}
+
+/// Reads `settings.json`, keeping every value that is still valid when some are not.
+/// The original file is copied to `settings.json.bak` before a later save can replace it.
+fn read_settings_file(path: &Path) -> Settings {
+    let Ok(raw) = std::fs::read(path) else {
+        return Settings::default();
+    };
+    let bytes = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    if let Ok(s) = serde_json::from_slice(bytes) {
+        return s;
+    }
+    let _ = std::fs::copy(path, path.with_extension("json.bak"));
+
+    let mut best = Settings::default();
+    let (Ok(serde_json::Value::Object(saved)), Ok(serde_json::Value::Object(mut merged))) =
+        (serde_json::from_slice(bytes), serde_json::to_value(&best))
+    else {
+        return best;
+    };
+    for (key, value) in saved {
+        let mut trial = merged.clone();
+        trial.insert(key, value);
+        if let Ok(s) = serde_json::from_value(serde_json::Value::Object(trial.clone())) {
+            best = s;
+            merged = trial;
+        }
+    }
+    best
+}
+
+/// Reads an add-on's `isleit-plugin.json`, resolving a relative `command` against its folder.
+fn read_addon_manifest(dir: &Path) -> Option<PluginEntry> {
+    let bytes = std::fs::read(dir.join("isleit-plugin.json")).ok()?;
+    let mut plugin: PluginEntry = serde_json::from_slice(&bytes).ok()?;
+    let local = dir.join(&plugin.command);
+    if !plugin.command.is_empty() && local.is_file() {
+        plugin.command = local.to_string_lossy().into_owned();
+    }
+    if plugin.source.is_empty() {
+        plugin.source = "addon".into();
+    }
+    Some(plugin)
+}
+
+fn is_own_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case("isleit") || id.eq_ignore_ascii_case("hyperisle")
 }
 
 fn addon_display_meta(id: &str, raw_folder: &str) -> (String, Option<String>) {
@@ -968,7 +1090,6 @@ fn parse_theme_toml(text: &str, dark: bool) -> SyncedTheme {
         match k.trim() {
             "window_bg" => out.window_bg = Some(c),
             "sidebar_bg" => out.sidebar_bg = Some(c),
-            "content_bg" => out.content_bg = Some(c),
             "card_bg" => out.card_bg = Some(c),
             "tile_bg" => out.tile_bg = Some(c),
             "tile_hover" => out.tile_hover = Some(c),
@@ -1005,9 +1126,56 @@ mod tests {
         };
         s.save(&tmp).unwrap();
 
-        let loaded = Settings::load(&tmp);
+        let loaded = Settings::load_with_system_dark(&tmp, true);
         assert_eq!(loaded.shape, IslandShape::Floating);
         assert!((loaded.frost - 0.77).abs() < 1e-5);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn invalid_value_does_not_reset_other_settings() {
+        let tmp = std::env::temp_dir().join(format!("hi-settings-salvage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let saved = r##"{"shape":"notch","sync_rustyfiles_glass":false,"nav_style":"from_the_future","frost":0.9,"opacity":"x"}"##;
+        std::fs::write(tmp.join("settings.json"), saved).unwrap();
+
+        let loaded = Settings::load_with_system_dark(&tmp, true);
+        assert_eq!(loaded.shape, IslandShape::Notch);
+        assert!((loaded.frost - 0.9).abs() < 1e-5);
+        assert_eq!(loaded.nav_style, NavStyle::default());
+        assert_eq!(std::fs::read_to_string(tmp.join("settings.json.bak")).unwrap(), saved);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn world_clocks_follow_daylight_saving() {
+        let hour = |label: &str, offset_minutes: i32, at: &str| {
+            let zone = WorldClockZone { label: label.into(), abbr: String::new(), offset_minutes };
+            zone.time_at(at.parse().unwrap()).hour()
+        };
+        assert_eq!(hour("Sydney", 600, "2026-12-24T00:00:00Z"), 11);
+        assert_eq!(hour("Sydney", 600, "2026-07-01T00:00:00Z"), 10);
+        assert_eq!(hour("NYC", -300, "2026-12-24T12:00:00Z"), 7);
+        assert_eq!(hour("NYC", -300, "2026-07-01T12:00:00Z"), 8);
+        assert_eq!(hour("Custom", 330, "2026-07-01T00:00:00Z"), 5);
+    }
+
+    #[test]
+    fn addon_manifest_is_read_from_its_installed_version() {
+        let tmp = std::env::temp_dir().join(format!("hi-settings-addon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let version = tmp.join("addons").join("demo").join("1.2.0");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("demo.exe"), b"").unwrap();
+        std::fs::write(tmp.join("addons/demo/installed.json"), r#"{"version":"1.2.0","exe":"demo.exe"}"#).unwrap();
+        std::fs::write(version.join("isleit-plugin.json"), r#"{"id":"demo","name":"Demo App","command":"demo.exe"}"#).unwrap();
+
+        let mut s = Settings::default();
+        s.load_plugins_from(&tmp.join("plugins"), &[tmp.join("addons")]);
+        assert_eq!(s.plugins.len(), 1);
+        assert_eq!(s.plugins[0].name, "Demo App");
+        assert_eq!(s.plugins[0].command, version.join("demo.exe").to_string_lossy());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -5,12 +5,13 @@
 use windows::Win32::Foundation::{GlobalFree, HANDLE};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows_core::w;
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
@@ -26,11 +27,23 @@ pub fn sequence_number() -> u32 {
 }
 
 pub fn read_clipboard() -> Option<ClipboardPayload> {
+    read(false)
+}
+
+/// Like `read_clipboard`, but returns `None` when the copying app (such as a password
+/// manager) marked the content as not to be recorded.
+pub fn read_clipboard_for_history() -> Option<ClipboardPayload> {
+    read(true)
+}
+
+fn read(for_history: bool) -> Option<ClipboardPayload> {
     unsafe {
         if OpenClipboard(None).is_err() {
             return None;
         }
-        let result = if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
+        let result = if for_history && is_excluded_from_history() {
+            None
+        } else if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
             read_hdrop().map(ClipboardPayload::Files)
         } else if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
             read_unicode_text().map(ClipboardPayload::Text)
@@ -40,6 +53,35 @@ pub fn read_clipboard() -> Option<ClipboardPayload> {
         let _ = CloseClipboard();
         result
     }
+}
+
+/// Checks the opt-out formats clipboard owners set. The clipboard must be open.
+unsafe fn is_excluded_from_history() -> bool {
+    let present = |format: u32| format != 0 && IsClipboardFormatAvailable(format).is_ok();
+    if present(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")))
+        || present(RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")))
+    {
+        return true;
+    }
+    // A DWORD: 0 means "keep out of clipboard history"
+    let can_include = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+    if !present(can_include) {
+        return false;
+    }
+    let Ok(h) = GetClipboardData(can_include) else {
+        return false;
+    };
+    let hg = windows::Win32::Foundation::HGLOBAL(h.0);
+    if GlobalSize(hg) < std::mem::size_of::<u32>() {
+        return false;
+    }
+    let ptr = GlobalLock(hg) as *const u32;
+    if ptr.is_null() {
+        return false;
+    }
+    let value = ptr.read_unaligned();
+    let _ = GlobalUnlock(hg);
+    value == 0
 }
 
 unsafe fn read_unicode_text() -> Option<String> {

@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 
 use hi_core::physics::Spring;
-use hi_core::settings::{IslandShape, NavStyle, Settings, WORLD_CLOCK_PRESETS};
+use hi_core::dock::Spot;
+use hi_core::settings::{IslandShape, NavStyle, Settings, Theme, VolumeStyle, WORLD_CLOCK_PRESETS};
 use hi_glass::canvas::{Canvas, Color, FontWeight, GlassKind, TextAlign};
 
 use crate::components::{
@@ -16,8 +17,10 @@ use crate::components::{
     draw_row_hover, draw_scrollbar_thumb, draw_settings_shell, draw_settings_sidebar,
     draw_shape_preview, draw_sidebar_pill, draw_status_led, icons,
 };
+use crate::motion::PageSwitch;
 use crate::state::WidgetTab;
-use crate::theme::Palette;
+use crate::theme::{Palette, max_radius};
+use crate::volume::{self, VolumeMotion};
 
 pub const SETTINGS_W: f32 = 640.0;
 pub const SETTINGS_H: f32 = 472.0;
@@ -91,6 +94,7 @@ pub enum ColorTarget {
 pub enum SettingsAction {
     Close,
     SelectPage(SettingsPage),
+    SetTheme(Theme),
     SetShape(IslandShape),
     SetNavStyle(NavStyle),
     ToggleSync,
@@ -109,7 +113,13 @@ pub enum SettingsAction {
     ToggleStartup,
     ToggleAutoHide,
     ToggleFullscreen,
-    ToggleDragReshape,
+    ToggleDragMove,
+    ToggleFace,
+    TogglePeekStrip,
+    ToggleTandem,
+    SetVolumeStyle(VolumeStyle),
+    SetSpot(Spot),
+    ResetSize,
     ToggleClock12h,
     ToggleWorldClock(&'static str, &'static str, i32),
     ToggleHideIsland,
@@ -133,10 +143,12 @@ pub struct SettingsUi {
     pub active_slider: Option<(SettingsSlider, f32, f32)>,
     pub hits: Vec<SettingsHit>,
     pub sidebar_pill_y: Spring,
-    pub page_slide: Spring,
+    pub page_switch: PageSwitch<SettingsPage>,
     pub switches: HashMap<String, Spring>,
-    pub widgets_scroll: f32,
-    pub widgets_max_scroll: f32,
+    pub scroll: f32,
+    pub max_scroll: f32,
+    /// Moves the volume samples.
+    pub volume: VolumeMotion,
 }
 
 impl SettingsUi {
@@ -147,10 +159,11 @@ impl SettingsUi {
             active_slider: None,
             hits: Vec::with_capacity(64),
             sidebar_pill_y: Spring::new(62.0, 440.0, 42.0),
-            page_slide: Spring::new(0.0, 420.0, 28.0),
+            page_switch: PageSwitch::default(),
             switches: HashMap::new(),
-            widgets_scroll: 0.0,
-            widgets_max_scroll: 0.0,
+            scroll: 0.0,
+            max_scroll: 0.0,
+            volume: VolumeMotion::default(),
         }
     }
 
@@ -159,17 +172,17 @@ impl SettingsUi {
             let old_idx = SettingsPage::ALL.iter().position(|&p| p == self.page).unwrap_or(0) as f32;
             let new_idx = SettingsPage::ALL.iter().position(|&p| p == page).unwrap_or(0) as f32;
             let dir = if new_idx >= old_idx { 1.0 } else { -1.0 };
+            self.page_switch.start(self.page, (), dir);
             self.page = page;
+            self.scroll = 0.0;
+            self.max_scroll = 0.0;
             self.sidebar_pill_y.set_target(62.0 + new_idx * 38.0);
-            self.page_slide.value = dir * 16.0;
-            self.page_slide.target = 0.0;
-            self.page_slide.velocity = -dir * 40.0;
         }
     }
 
     pub fn is_settled(&self) -> bool {
         self.sidebar_pill_y.is_settled()
-            && self.page_slide.is_settled()
+            && !self.page_switch.is_active()
             && self.switches.values().all(Spring::is_settled)
     }
 
@@ -178,7 +191,7 @@ impl SettingsUi {
         let idx = SettingsPage::ALL.iter().position(|&p| p == self.page).unwrap_or(0) as f32;
         self.sidebar_pill_y.set_target(62.0 + idx * 38.0);
         self.sidebar_pill_y.step(dt);
-        self.page_slide.step(dt);
+        self.page_switch.step(dt);
 
         self.set_sw_target("sync", s.sync_rustyfiles_glass);
         self.set_sw_target("dark", s.dark_mode);
@@ -190,7 +203,11 @@ impl SettingsUi {
         self.set_sw_target("startup", s.start_with_windows);
         self.set_sw_target("autohide", s.auto_hide);
         self.set_sw_target("fullscreen", s.tuck_in_fullscreen);
-        self.set_sw_target("reshape", s.allow_drag_reshape);
+        self.set_sw_target("move", s.drag_to_move);
+        self.set_sw_target("face", s.face);
+        self.set_sw_target("strip", s.peek_strip);
+        self.set_sw_target("tandem", s.tandem);
+        self.set_sw_target("clock12h", s.clock_12h);
         for tab in WidgetTab::ALL {
             self.set_sw_target(&format!("w:{}", tab.key()), s.is_widget_enabled(tab.key()));
         }
@@ -238,7 +255,8 @@ impl SettingsUi {
         let h = SETTINGS_H;
         let sb_w = 148.0;
 
-        c.push_clip_round_rect(0.0, 0.0, w, h, 18.0);
+        c.set_max_radius(max_radius(s));
+        c.push_clip_round_rect(0.0, 0.0, w, h, 18.0f32.min(max_radius(s)));
 
         // FigCraft translucent shell + sidebar so HyperGlass breathes through cleanly
         draw_settings_shell(c, w, h, &pal, 1.0);
@@ -334,57 +352,158 @@ impl SettingsUi {
             action: SettingsAction::Close,
         });
 
-        // Page header
         let px = sb_w + 26.0;
         let pw = w - sb_w - 52.0;
+        draw_divider(c, px, 52.0, pw, &pal, 1.0);
+
+        let first_hit = self.hits.len();
+        let leaving: Vec<_> = self.page_switch.leaving.iter().map(|l| (l.page, self.page_switch.offset_of(l))).collect();
+        for (page, offset) in leaving {
+            if offset.abs() < 1.0 {
+                self.draw_page(page, c, s, &pal, px, offset, pw);
+            }
+        }
+        self.hits.truncate(first_hit);
+        let offset = self.page_switch.offset();
+        self.draw_page(self.page, c, s, &pal, px, offset, pw);
+        c.set_alpha(1.0);
+        if offset.abs() > 0.2 {
+            self.hits.truncate(first_hit);
+        }
+        c.pop_clip();
+    }
+
+    /// Title and body of one page, `offset` page lengths away from its place during a page change.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_page(&mut self, page: SettingsPage, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, offset: f32, w: f32) {
+        // The titles swap in the same spot, so one is gone before the other shows
+        c.set_alpha(1.0 - 2.0 * offset.abs());
         c.draw_text_font(
             &pal.display_font,
-            self.page.label(),
-            px,
-            18.0,
-            pw - 40.0,
+            page.label(),
+            x,
+            18.0 + offset * 24.0,
+            w - 40.0,
             28.0,
             18.0,
             FontWeight::Bold,
             pal.big_text,
             TextAlign::Left,
         );
-        draw_divider(c, px, 52.0, pw, &pal, 1.0);
-
-        let body_y = 66.0 + self.page_slide.value * 0.45;
-        let slide_x = px + self.page_slide.value * 0.65;
+        c.set_alpha(PageSwitch::<SettingsPage>::alpha(offset));
         let clip_top = 54.0;
-        let clip_bot = h - 10.0;
-        c.push_clip_rect(sb_w + 1.0, clip_top, w - sb_w - 1.0, clip_bot - clip_top);
-        match self.page {
-            SettingsPage::Style => self.draw_style(c, s, &pal, slide_x, body_y, pw),
-            SettingsPage::Colors => self.draw_colors(c, s, &pal, slide_x, body_y, pw),
-            SettingsPage::Widgets => {
-                let hit_start = self.hits.len();
-                self.draw_widgets(c, s, &pal, slide_x, body_y, pw, clip_bot - body_y);
-                let mut idx = hit_start;
-                while idx < self.hits.len() {
-                    let top = self.hits[idx].y.max(clip_top);
-                    let bot = (self.hits[idx].y + self.hits[idx].h).min(clip_bot);
-                    if bot - top < 4.0 {
-                        self.hits.remove(idx);
-                    } else {
-                        self.hits[idx].y = top;
-                        self.hits[idx].h = bot - top;
-                        idx += 1;
-                    }
-                }
+        let clip_bot = SETTINGS_H - 10.0;
+        let y = 66.0 + offset * (clip_bot - clip_top);
+        c.push_clip_rect(x - 25.0, clip_top, w + 51.0, clip_bot - clip_top);
+        let scroll = if page == self.page { self.scroll } else { 0.0 };
+        let first_hit = self.hits.len();
+        let sy = y - scroll;
+        // Leaves room for the scrollbar
+        let cw = if page == self.page && self.max_scroll > 1.0 { w - 10.0 } else { w };
+        let end = match page {
+            SettingsPage::Style => self.draw_style(c, s, pal, x, sy, cw),
+            SettingsPage::Colors => self.draw_colors(c, s, pal, x, sy, cw),
+            SettingsPage::Widgets => self.draw_widgets(c, s, pal, x, sy, cw),
+            SettingsPage::Behavior => self.draw_behavior(c, s, pal, x, sy, cw),
+            SettingsPage::About => {
+                self.draw_about(c, pal, x, sy, cw);
+                sy
             }
-            SettingsPage::Behavior => self.draw_behavior(c, s, &pal, slide_x, body_y, pw),
-            SettingsPage::About => self.draw_about(c, &pal, slide_x, body_y, pw),
+        };
+        // Whatever is scrolled out of view cannot be clicked
+        let mut idx = first_hit;
+        while idx < self.hits.len() {
+            let top = self.hits[idx].y.max(clip_top);
+            let bot = (self.hits[idx].y + self.hits[idx].h).min(clip_bot);
+            if bot - top < 4.0 {
+                self.hits.remove(idx);
+            } else {
+                self.hits[idx].y = top;
+                self.hits[idx].h = bot - top;
+                idx += 1;
+            }
+        }
+        if page == self.page {
+            let (total, view) = (end - sy + 8.0, clip_bot - 66.0);
+            self.max_scroll = (total - view).max(0.0);
+            self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+            if self.max_scroll > 1.0 {
+                let track = view - 8.0;
+                let thumb = (track * view / total).clamp(24.0, track);
+                draw_scrollbar_thumb(c, x + w - 4.0, y + self.scroll / self.max_scroll * (track - thumb), 3.0, thumb, pal, 0.85);
+            }
         }
         c.pop_clip_rect();
-        c.pop_clip();
     }
 
-    fn draw_style(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32, w: f32) {
-        c.draw_text_font(&pal.ui_font, "Shape", x, y, 100.0, 20.0, 12.0, FontWeight::SemiBold, pal.small_text, TextAlign::Left);
-        let sy = y + 24.0;
+    /// Small picture of the island in one look.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_theme_card(&mut self, c: &mut Canvas<'_>, s: &Settings, theme: Theme, pal: &Palette, x: f32, y: f32, w: f32) {
+        let active = s.theme == theme;
+        let hov = self.is_hov(x, y, w, 56.0);
+        if active {
+            draw_glass_card_selected(c, x, y, w, 56.0, pal, 1.0);
+        } else {
+            draw_glass_card(c, x, y, w, 56.0, pal, if hov { 1.0 } else { 0.86 });
+        }
+        let look = Settings { theme, ..s.clone() };
+        let p = Palette::from_settings(&look);
+        let (pw, ph) = (w - 14.0, 17.0f32);
+        let (px, py) = (x + 7.0, y + 10.0);
+        let r = (ph * 0.5).min(max_radius(&look));
+        let fill = match Palette::solid_surface(&look) {
+            Some(rgb) => Color::from_rgb_arr(rgb, 1.0),
+            None => pal.big_text.with_alpha(0.22),
+        };
+        let edge = Palette::border(&look).map_or(pal.big_text.with_alpha(0.20), |b| Color::rgba(b[0], b[1], b[2], 1.0));
+        c.set_max_radius(max_radius(&look));
+        c.fill_round_rect(px - 1.0, py - 1.0, pw + 2.0, ph + 2.0, r + 1.0, edge);
+        c.fill_round_rect(px, py, pw, ph, r, fill);
+        // The avatar and the accent, where the island has them
+        c.fill_round_rect(px + 6.0, py + 4.0, 9.0, 9.0, 4.5, p.big_text);
+        c.fill_round_rect(px + pw - 15.0, py + 7.0, 9.0, 3.0, 1.5, p.accent);
+        c.set_max_radius(max_radius(s));
+        let (weight, ink) = if active { (FontWeight::SemiBold, pal.big_text) } else { (FontWeight::Medium, pal.small_text) };
+        c.draw_text_font(&pal.ui_font, theme.label(), x, y + 33.0, w, 18.0, 10.0, weight, ink, TextAlign::Center);
+        self.hits.push(SettingsHit { x, y, w, h: 56.0, action: SettingsAction::SetTheme(theme) });
+    }
+
+    fn section(c: &mut Canvas<'_>, pal: &Palette, label: &str, x: f32, y: f32) {
+        c.draw_text_font(&pal.ui_font, label, x, y, 200.0, 18.0, 12.0, FontWeight::SemiBold, pal.small_text, TextAlign::Left);
+    }
+
+    /// Each page returns where its contents end.
+    fn draw_style(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32, w: f32) -> f32 {
+        Self::section(c, pal, "Look", x, y - 4.0);
+        let mut ry = y + 18.0;
+        let gap = 7.0;
+        let cw = (w - gap * 5.0) / 6.0;
+        for (i, theme) in Theme::ALL.into_iter().enumerate() {
+            self.draw_theme_card(c, s, theme, pal, x + i as f32 * (cw + gap), ry, cw);
+        }
+
+        ry += 68.0;
+        Self::section(c, pal, "Volume bar", x, ry);
+        ry += 22.0;
+        let vw = (w - gap * 4.0) / 5.0;
+        for (i, style) in VolumeStyle::ALL.into_iter().enumerate() {
+            let vx = x + i as f32 * (vw + gap);
+            let active = s.volume_style == style;
+            let hov = self.is_hov(vx, ry, vw, 50.0);
+            if active {
+                draw_glass_card_selected(c, vx, ry, vw, 50.0, pal, 1.0);
+            } else {
+                draw_glass_card(c, vx, ry, vw, 50.0, pal, if hov { 1.0 } else { 0.86 });
+            }
+            volume::draw(c, style, &self.volume, vx + 1.0, ry + 17.0, vw - 2.0, 0.66, None, false, pal, 1.0);
+            let (weight, ink) = if active { (FontWeight::SemiBold, pal.big_text) } else { (FontWeight::Medium, pal.small_text) };
+            c.draw_text_font(&pal.ui_font, style.label(), vx, ry + 30.0, vw, 17.0, 10.5, weight, ink, TextAlign::Center);
+            self.hits.push(SettingsHit { x: vx, y: ry, w: vw, h: 50.0, action: SettingsAction::SetVolumeStyle(style) });
+        }
+
+        ry += 62.0;
+        Self::section(c, pal, "Shape", x, ry);
+        let sy = ry + 22.0;
         let gap = 10.0;
         let cw = (w - gap * 3.0) / 4.0;
         for (i, shape) in IslandShape::ALL.iter().enumerate() {
@@ -397,44 +516,31 @@ impl SettingsUi {
                 draw_glass_card(c, bx, sy, cw, 56.0, pal, if hov { 1.0 } else { 0.86 });
             }
             draw_shape_preview(c, *shape, bx, sy + 7.0, cw, active, pal, 1.0);
-            c.draw_text_font(
-                &pal.ui_font,
-                shape.label(),
-                bx,
-                sy + 32.0,
-                cw,
-                20.0,
-                11.5,
-                if active { FontWeight::SemiBold } else { FontWeight::Medium },
-                if active { pal.big_text } else { pal.small_text },
-                TextAlign::Center,
-            );
-            self.hits.push(SettingsHit {
-                x: bx,
-                y: sy,
-                w: cw,
-                h: 56.0,
-                action: SettingsAction::SetShape(*shape),
-            });
+            let (weight, ink) = if active { (FontWeight::SemiBold, pal.big_text) } else { (FontWeight::Medium, pal.small_text) };
+            c.draw_text_font(&pal.ui_font, shape.label(), bx, sy + 32.0, cw, 20.0, 11.5, weight, ink, TextAlign::Center);
+            self.hits.push(SettingsHit { x: bx, y: sy, w: cw, h: 56.0, action: SettingsAction::SetShape(*shape) });
         }
 
-        let mut ry = sy + 72.0;
+        let mut ry = sy + 70.0;
         let op_norm = ((s.opacity - 0.15) / 0.85).clamp(0.0, 1.0);
         self.draw_slider_row(c, x, ry, w, "Opacity", op_norm, &format!("{}%", (s.opacity * 100.0).round() as i32), pal, SettingsSlider::Opacity);
-        ry += 38.0;
-        self.draw_slider_row(c, x, ry, w, "Frost", s.frost, &format!("{}%", (s.frost * 100.0).round() as i32), pal, SettingsSlider::Frost);
-        ry += 38.0;
-        self.draw_slider_row(c, x, ry, w, "Tint", s.tint, &format!("{}%", (s.tint * 100.0).round() as i32), pal, SettingsSlider::Tint);
-        ry += 38.0;
-        self.draw_slider_row(c, x, ry, w, "Refraction", s.refraction, &format!("{}%", (s.refraction * 100.0).round() as i32), pal, SettingsSlider::Refraction);
-        ry += 38.0;
-        self.draw_slider_row(c, x, ry, w, "Saturation", s.saturation, &format!("{}%", (s.saturation * 100.0).round() as i32), pal, SettingsSlider::Saturation);
-        ry += 44.0;
+        if s.theme == Theme::Glass {
+            for (label, value, slider) in [
+                ("Frost", s.frost, SettingsSlider::Frost),
+                ("Tint", s.tint, SettingsSlider::Tint),
+                ("Refraction", s.refraction, SettingsSlider::Refraction),
+                ("Saturation", s.saturation, SettingsSlider::Saturation),
+            ] {
+                ry += 32.0;
+                self.draw_slider_row(c, x, ry, w, label, value, &format!("{}%", (value * 100.0).round() as i32), pal, slider);
+            }
+        }
+        ry += 42.0;
 
         draw_divider(c, x, ry - 8.0, w, pal, 1.0);
         let half = (w - 16.0) * 0.5;
-        self.draw_switch_row(c, x, ry + 4.0, half, "Theme Sync", "sync", s.sync_rustyfiles_glass, pal, SettingsAction::ToggleSync);
-        self.draw_switch_row(c, x + half + 16.0, ry + 4.0, half, "Dark Mode", "dark", s.dark_mode, pal, SettingsAction::ToggleDark);
+        self.draw_switch_row(c, x, ry + 4.0, half, "Dark Mode", "dark", s.dark_mode, pal, SettingsAction::ToggleDark);
+        self.draw_switch_row(c, x + half + 16.0, ry + 4.0, half, "Theme Sync", "sync", s.sync_rustyfiles_glass, pal, SettingsAction::ToggleSync);
 
         ry += 42.0;
         c.draw_text_font(&pal.ui_font, "Navigation", x, ry + 4.0, 120.0, 22.0, 12.5, FontWeight::Medium, pal.big_text, TextAlign::Left);
@@ -442,15 +548,24 @@ impl SettingsUi {
             let nx = x + w - 134.0 + i as f32 * 70.0;
             self.draw_pill(c, nx, ry + 2.0, 64.0, 26.0, nav.label(), s.nav_style == *nav, pal, SettingsAction::SetNavStyle(*nav));
         }
+        ry + 34.0
     }
 
-    fn draw_colors(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32, w: f32) {
+    fn draw_colors(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32, w: f32) -> f32 {
+        if !s.takes_colors() {
+            let note = format!("{} brings its own colors", s.theme.label());
+            c.draw_text_font(&pal.ui_font, &note, x, y + 120.0, w, 24.0, 13.0, FontWeight::Medium, pal.small_text, TextAlign::Center);
+            return y;
+        }
         let mut ry = y;
         self.draw_color_row(c, x, ry, w, "Background", "bg_col", s.active_bg_enabled(), s.active_bg_color(), pal, ColorTarget::Background, SettingsAction::ToggleBgColor);
         ry += 48.0;
         self.draw_color_row(c, x, ry, w, "Big Text", "big_col", s.active_big_text_enabled(), s.active_big_text_color(), pal, ColorTarget::BigText, SettingsAction::ToggleBigTextColor);
         ry += 48.0;
         self.draw_color_row(c, x, ry, w, "Small Text", "small_col", s.active_small_text_enabled(), s.active_small_text_color(), pal, ColorTarget::SmallText, SettingsAction::ToggleSmallTextColor);
+        if s.theme != Theme::Glass {
+            return ry + 40.0;
+        }
         ry += 52.0;
 
         draw_divider(c, x, ry - 6.0, w, pal, 1.0);
@@ -462,10 +577,10 @@ impl SettingsUi {
         self.draw_color_row(c, x, ry, w, "Text Glow", "glow", s.font_glow, &s.font_glow_color, pal, ColorTarget::TextGlow, SettingsAction::ToggleFontGlow);
         ry += 44.0;
         self.draw_slider_row(c, x, ry, w, "Glow Power", s.font_glow_intensity, &format!("{}%", (s.font_glow_intensity * 100.0).round() as i32), pal, SettingsSlider::TextGlowIntensity);
+        ry + 34.0
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_widgets(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32, w: f32, view_h: f32) {
+    fn draw_widgets(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32, w: f32) -> f32 {
         let builtin: Vec<WidgetTab> = WidgetTab::ALL
             .iter()
             .copied()
@@ -473,12 +588,7 @@ impl SettingsUi {
             .collect();
         let builtin_rows = builtin.len().div_ceil(2) as f32;
         let addon_rows = s.plugins.len().max(1) as f32;
-        let total_h = 26.0 + builtin_rows * 34.0 + 48.0 + addon_rows * 38.0 + 8.0;
-        self.widgets_max_scroll = (total_h - view_h).max(0.0);
-        self.widgets_scroll = self.widgets_scroll.clamp(0.0, self.widgets_max_scroll);
-
-        let sy = y - self.widgets_scroll;
-        let content_w = if self.widgets_max_scroll > 1.0 { w - 10.0 } else { w };
+        let (sy, content_w) = (y, w);
 
         c.draw_text_font(&pal.ui_font, "Built-in", x, sy, 120.0, 18.0, 12.0, FontWeight::SemiBold, pal.small_text, TextAlign::Left);
         let col_w = (content_w - 24.0) * 0.5;
@@ -514,25 +624,62 @@ impl SettingsUi {
             }
         }
 
-        if self.widgets_max_scroll > 1.0 {
-            let track_h = view_h - 8.0;
-            let thumb_h = (track_h * (view_h / total_h)).clamp(24.0, track_h);
-            let thumb_y = y + (self.widgets_scroll / self.widgets_max_scroll) * (track_h - thumb_h);
-            draw_scrollbar_thumb(c, x + w - 4.0, thumb_y, 3.0, thumb_h, pal, 0.85);
+        list_y + addon_rows * 38.0
+    }
+
+    /// The screen with its eight spots; clicking one sends the island there.
+    fn draw_spots(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32) {
+        const W: f32 = 164.0;
+        const H: f32 = 96.0;
+        draw_glass_card(c, x, y, W, H, pal, 1.0);
+        for spot in Spot::ALL {
+            let (wx, wy) = spot.walls();
+            let active = s.spot == spot;
+            let (cx, cy) = (x + W * 0.5 + wx * (W * 0.5 - 18.0), y + H * 0.5 + wy * (H * 0.5 - 14.0));
+            let hov = self.is_hov(cx - 18.0, cy - 14.0, 36.0, 28.0);
+            let col = if active { pal.accent } else { pal.big_text.with_alpha(if hov { 0.62 } else { 0.28 }) };
+            // Drawn in the shape the island takes there
+            if spot.is_corner() {
+                let (l, t) = (if wx < 0.0 { cx - 10.0 } else { cx - 8.0 }, if wy < 0.0 { cy - 7.0 } else { cy + 3.0 });
+                c.fill_round_rect(l, t, 18.0, 5.0, 2.0, col);
+                let vx = if wx < 0.0 { cx - 10.0 } else { cx + 5.0 };
+                let vy = if wy < 0.0 { cy - 2.0 } else { cy - 7.0 };
+                c.fill_round_rect(vx, vy, 5.0, 10.0, 2.0, col);
+            } else if spot.is_side() {
+                c.fill_round_rect(cx + wx * 6.0 - 2.5, cy - 9.0, 5.0, 18.0, 2.5, col);
+            } else {
+                c.fill_round_rect(cx - 13.0, cy + wy * 4.0 - 2.5, 26.0, 5.0, 2.5, col);
+            }
+            self.hits.push(SettingsHit { x: cx - 18.0, y: cy - 14.0, w: 36.0, h: 28.0, action: SettingsAction::SetSpot(spot) });
         }
     }
 
-    fn draw_behavior(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32, w: f32) {
-        let mut ry = y;
-        self.draw_switch_row(c, x, ry, w, "Startup", "startup", s.start_with_windows, pal, SettingsAction::ToggleStartup);
-        ry += 38.0;
-        self.draw_switch_row(c, x, ry, w, "Auto-hide", "autohide", s.auto_hide, pal, SettingsAction::ToggleAutoHide);
-        ry += 38.0;
-        self.draw_switch_row(c, x, ry, w, "Fullscreen", "fullscreen", s.tuck_in_fullscreen, pal, SettingsAction::ToggleFullscreen);
-        ry += 38.0;
-        self.draw_switch_row(c, x, ry, w, "Drag Shape", "reshape", s.allow_drag_reshape, pal, SettingsAction::ToggleDragReshape);
-        ry += 38.0;
-        self.draw_switch_row(c, x, ry, w, "12-Hour", "clock12h", s.clock_12h, pal, SettingsAction::ToggleClock12h);
+    fn draw_behavior(&mut self, c: &mut Canvas<'_>, s: &Settings, pal: &Palette, x: f32, y: f32, w: f32) -> f32 {
+        Self::section(c, pal, "Place", x, y - 4.0);
+        self.draw_spots(c, s, pal, x, y + 20.0);
+        let rx = x + 184.0;
+        let rw = w - 184.0;
+        self.draw_switch_row(c, rx, y + 18.0, rw, "Drag to Move", "move", s.drag_to_move, pal, SettingsAction::ToggleDragMove);
+        self.draw_switch_row(c, rx, y + 52.0, rw, "Edge Strip", "strip", s.peek_strip, pal, SettingsAction::TogglePeekStrip);
+        self.draw_pill(c, rx, y + 90.0, 96.0, 26.0, "Reset Size", false, pal, SettingsAction::ResetSize);
+
+        let mut ry = y + 134.0;
+        draw_divider(c, x, ry - 6.0, w, pal, 1.0);
+        ry += 2.0;
+        let half = (w - 24.0) * 0.5;
+        let rows = [
+            ("Tandem", "tandem", s.tandem, SettingsAction::ToggleTandem),
+            ("Avatar", "face", s.face, SettingsAction::ToggleFace),
+            ("Startup", "startup", s.start_with_windows, SettingsAction::ToggleStartup),
+            ("12-Hour", "clock12h", s.clock_12h, SettingsAction::ToggleClock12h),
+            ("Auto-hide", "autohide", s.auto_hide, SettingsAction::ToggleAutoHide),
+            ("Fullscreen", "fullscreen", s.tuck_in_fullscreen, SettingsAction::ToggleFullscreen),
+        ];
+        for (i, (label, key, on, action)) in rows.into_iter().enumerate() {
+            let cx = x + (i % 2) as f32 * (half + 24.0);
+            self.draw_switch_row(c, cx, ry + (i / 2) as f32 * 35.0, half, label, key, on, pal, action);
+        }
+        ry += 2.0 * 35.0;
         ry += 42.0;
         draw_divider(c, x, ry - 6.0, w, pal, 1.0);
         let delay_norm = ((s.auto_rehide_secs.clamp(1, 15) as f32 - 1.0) / 14.0).clamp(0.0, 1.0);
@@ -554,7 +701,7 @@ impl SettingsUi {
         let gy = ry + 26.0;
         let gap = 8.0;
         let cw = (w - gap * 3.0) / 4.0;
-        for (i, &(label, abbr, offset)) in WORLD_CLOCK_PRESETS.iter().enumerate() {
+        for (i, &(label, abbr, offset, _)) in WORLD_CLOCK_PRESETS.iter().enumerate() {
             let col = i % 4;
             let row = i / 4;
             let bx = x + col as f32 * (cw + gap);
@@ -562,6 +709,7 @@ impl SettingsUi {
             let active = s.has_world_clock(label);
             self.draw_pill(c, bx, by, cw, 23.0, label, active, pal, SettingsAction::ToggleWorldClock(label, abbr, offset));
         }
+        gy + WORLD_CLOCK_PRESETS.len().div_ceil(4) as f32 * 28.0
     }
 
     fn draw_about(&mut self, c: &mut Canvas<'_>, pal: &Palette, x: f32, y: f32, w: f32) {

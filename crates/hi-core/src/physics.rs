@@ -1,6 +1,7 @@
 //! Critically-damped spring physics for liquid notch/island morphing,
-//! hover/click expansion, and pull-to-tuck gestures.
+//! hover/click expansion and hiding.
 
+use crate::dock::Spot;
 use crate::settings::IslandShape;
 
 #[derive(Clone, Copy, Debug)]
@@ -34,12 +35,16 @@ impl Spring {
     }
 
     pub fn step(&mut self, dt: f32) {
-        let dt = dt.clamp(0.001, 0.05);
-        let force = -self.stiffness * (self.value - self.target);
-        let damp = -self.damping * self.velocity;
-        let accel = force + damp;
-        self.velocity += accel * dt;
-        self.value += self.velocity * dt;
+        let dt = dt.clamp(0.0, 0.05);
+        // Long frames are split so a stiff spring stays stable after an idle pause
+        let steps = (dt / 0.017).ceil().max(1.0);
+        let dt = dt / steps;
+        for _ in 0..steps as u32 {
+            let force = -self.stiffness * (self.value - self.target);
+            let damp = -self.damping * self.velocity;
+            self.velocity += (force + damp) * dt;
+            self.value += self.velocity * dt;
+        }
 
         if self.is_settled() {
             self.value = self.target;
@@ -68,27 +73,44 @@ pub enum IslandPose {
 pub struct IslandMotion {
     pub width: Spring,
     pub height: Spring,
-    pub top_gap: Spring,
+    /// Space between the island and the screen edges it sits on.
+    pub gap: Spring,
     pub corner_radius: Spring,
     pub notch_factor: Spring,
     pub opacity: Spring,
+    /// Thickness of an L's arms in a corner.
+    pub arm: Spring,
+    /// How far an L has filled out into a panel, 0 to 1.
+    pub fill: Spring,
+}
+
+/// Lively height spring for opening and closing the island.
+const HEIGHT_DAMPING: f32 = 26.0;
+/// Height spring without overshoot, for changing sections while it stays open.
+const HEIGHT_DAMPING_CALM: f32 = 42.0;
+
+/// Thickness, edge gap, corner radius and whether it is bonded to the edge.
+pub fn compact_look(shape: IslandShape) -> (f32, f32, f32, bool) {
+    match shape {
+        IslandShape::Notch => (34.0, 0.0, 16.0, true),
+        IslandShape::Floating => (34.0, 8.0, 17.0, false),
+        IslandShape::Minimal => (26.0, 0.0, 11.0, true),
+        IslandShape::Dock => (38.0, 8.0, 13.0, false),
+    }
 }
 
 impl IslandMotion {
     pub fn new(shape: IslandShape) -> Self {
-        let (gap, notch, h, r) = match shape {
-            IslandShape::Notch => (0.0, 1.0, 34.0, 16.0),
-            IslandShape::Floating => (10.0, 0.0, 34.0, 17.0),
-            IslandShape::Minimal => (0.0, 1.0, 26.0, 11.0),
-            IslandShape::Dock => (8.0, 0.0, 38.0, 13.0),
-        };
+        let (h, gap, r, bonded) = compact_look(shape);
         Self {
             width: Spring::new(208.0, 440.0, 26.0),
-            height: Spring::new(h, 440.0, 26.0),
-            top_gap: Spring::new(gap, 380.0, 25.0),
+            height: Spring::new(h, 440.0, HEIGHT_DAMPING),
+            gap: Spring::new(gap, 380.0, 25.0),
             corner_radius: Spring::new(r, 360.0, 24.0),
-            notch_factor: Spring::new(notch, 340.0, 24.0),
+            notch_factor: Spring::new(f32::from(bonded), 340.0, 24.0),
             opacity: Spring::new(1.0, 320.0, 26.0),
+            arm: Spring::new(h, 440.0, 26.0),
+            fill: Spring::new(0.0, 300.0, 34.0),
         }
     }
 
@@ -98,144 +120,66 @@ impl IslandMotion {
         self.height.velocity += dy;
     }
 
-    /// Updates spring targets for the desired pose, shape, and tailored expanded dimensions.
-    pub fn set_pose_sized(
-        &mut self,
-        pose: IslandPose,
-        shape: IslandShape,
-        compact_width: f32,
-        expanded_size: (f32, f32),
-    ) {
-        match pose {
-            IslandPose::Tucked => {
-                self.width.set_target(84.0);
-                self.height.set_target(4.0);
-                self.top_gap.set_target(0.0);
-                self.corner_radius.set_target(2.0);
-                self.notch_factor.set_target(1.0);
-                self.opacity.set_target(0.0);
-            }
-            IslandPose::Compact => {
-                match shape {
-                    IslandShape::Notch => {
-                        self.width.set_target(compact_width.clamp(184.0, 380.0));
-                        self.height.set_target(34.0);
-                        self.top_gap.set_target(0.0);
-                        self.notch_factor.set_target(1.0);
-                        self.corner_radius.set_target(16.0);
-                    }
-                    IslandShape::Floating => {
-                        self.width.set_target(compact_width.clamp(184.0, 380.0));
-                        self.height.set_target(34.0);
-                        self.top_gap.set_target(8.0);
-                        self.notch_factor.set_target(0.0);
-                        self.corner_radius.set_target(17.0);
-                    }
-                    IslandShape::Minimal => {
-                        self.width.set_target((compact_width + 24.0).clamp(210.0, 396.0));
-                        self.height.set_target(26.0);
-                        self.top_gap.set_target(0.0);
-                        self.notch_factor.set_target(1.0);
-                        self.corner_radius.set_target(11.0);
-                    }
-                    IslandShape::Dock => {
-                        self.width.set_target((compact_width + 32.0).clamp(220.0, 396.0));
-                        self.height.set_target(38.0);
-                        self.top_gap.set_target(8.0);
-                        self.notch_factor.set_target(0.0);
-                        self.corner_radius.set_target(13.0);
-                    }
-                }
-                self.opacity.set_target(1.0);
-            }
-            IslandPose::Expanded => {
-                self.width.set_target(expanded_size.0.clamp(360.0, 456.0));
-                self.height.set_target(expanded_size.1.clamp(164.0, 276.0));
-                match shape {
-                    IslandShape::Notch | IslandShape::Minimal => {
-                        self.top_gap.set_target(0.0);
-                        self.notch_factor.set_target(1.0);
-                        self.corner_radius.set_target(24.0);
-                    }
-                    IslandShape::Floating => {
-                        self.top_gap.set_target(10.0);
-                        self.notch_factor.set_target(0.0);
-                        self.corner_radius.set_target(26.0);
-                    }
-                    IslandShape::Dock => {
-                        self.top_gap.set_target(10.0);
-                        self.notch_factor.set_target(0.0);
-                        self.corner_radius.set_target(18.0);
-                    }
-                }
-                self.opacity.set_target(1.0);
-            }
+    /// Resizes without bounce until the island next leaves the expanded pose.
+    pub fn calm_height(&mut self) {
+        self.height.damping = HEIGHT_DAMPING_CALM;
+    }
+
+    /// Updates spring targets for a pose at a spot. `size` is the outer size there; `panel` is true when
+    /// the island is a filled panel rather than its bare compact shape.
+    pub fn set_pose(&mut self, pose: IslandPose, shape: IslandShape, spot: Spot, size: (f32, f32), panel: bool, strip: bool) {
+        if pose != IslandPose::Expanded {
+            self.height.damping = HEIGHT_DAMPING;
+        }
+        let (thick, gap, radius, bonded) = compact_look(shape);
+        self.width.set_target(size.0);
+        self.height.set_target(size.1);
+        self.arm.set_target(thick);
+        self.fill.set_target(f32::from(panel));
+        self.gap.set_target(gap);
+        self.notch_factor.set_target(f32::from(bonded));
+        self.opacity.set_target(1.0);
+        self.corner_radius.set_target(match (pose, panel, shape) {
+            (IslandPose::Tucked, ..) => 2.0,
+            (_, true, IslandShape::Floating) => 26.0,
+            (_, true, IslandShape::Dock) => 18.0,
+            (_, true, _) => 24.0,
+            _ if spot.is_side() => radius.max(size.0 * 0.5).min(19.0),
+            _ => radius,
+        });
+        if pose == IslandPose::Tucked {
+            let (long, thin) = if strip { (92.0, 5.0) } else { (84.0, 4.0) };
+            let (w, h) = if spot.is_corner() { (44.0, 44.0) } else if spot.is_side() { (thin, long) } else { (long, thin) };
+            self.width.set_target(w);
+            self.height.set_target(h);
+            self.arm.set_target(thin);
+            self.gap.set_target(0.0);
+            self.notch_factor.set_target(1.0);
+            self.opacity.set_target(if strip { 1.0 } else { 0.0 });
         }
     }
 
-    /// Convenience wrapper using default expanded size.
-    pub fn set_pose(&mut self, pose: IslandPose, shape: IslandShape, compact_width: f32) {
-        self.set_pose_sized(pose, shape, compact_width, (408.0, 224.0));
+    fn springs(&self) -> [&Spring; 8] {
+        [&self.width, &self.height, &self.gap, &self.corner_radius, &self.notch_factor, &self.opacity, &self.arm, &self.fill]
     }
 
     pub fn step(&mut self, dt: f32) {
-        self.width.step(dt);
-        self.height.step(dt);
-        self.top_gap.step(dt);
-        self.corner_radius.step(dt);
-        self.notch_factor.step(dt);
-        self.opacity.step(dt);
+        for s in [
+            &mut self.width,
+            &mut self.height,
+            &mut self.gap,
+            &mut self.corner_radius,
+            &mut self.notch_factor,
+            &mut self.opacity,
+            &mut self.arm,
+            &mut self.fill,
+        ] {
+            s.step(dt);
+        }
     }
 
     pub fn is_settled(&self) -> bool {
-        self.width.is_settled()
-            && self.height.is_settled()
-            && self.top_gap.is_settled()
-            && self.corner_radius.is_settled()
-            && self.notch_factor.is_settled()
-            && self.opacity.is_settled()
-    }
-}
-
-/// Evaluates vertical drag gestures (pull-to-tuck, pull-to-reveal, and Notch <-> Floating reshape).
-pub fn evaluate_vertical_drag(
-    pose: IslandPose,
-    shape: IslandShape,
-    allow_reshape: bool,
-    delta_y: f32,
-) -> (IslandPose, IslandShape) {
-    match pose {
-        IslandPose::Tucked => {
-            if delta_y > 18.0 {
-                (IslandPose::Compact, shape)
-            } else {
-                (IslandPose::Tucked, shape)
-            }
-        }
-        IslandPose::Compact => {
-            if delta_y < -22.0 {
-                if allow_reshape && shape == IslandShape::Floating && delta_y > -48.0 {
-                    (IslandPose::Compact, IslandShape::Notch)
-                } else {
-                    (IslandPose::Tucked, shape)
-                }
-            } else if delta_y > 26.0 {
-                if allow_reshape && shape == IslandShape::Notch && delta_y < 60.0 {
-                    (IslandPose::Compact, IslandShape::Floating)
-                } else {
-                    (IslandPose::Expanded, shape)
-                }
-            } else {
-                (IslandPose::Compact, shape)
-            }
-        }
-        IslandPose::Expanded => {
-            if delta_y < -36.0 {
-                (IslandPose::Compact, shape)
-            } else {
-                (IslandPose::Expanded, shape)
-            }
-        }
+        self.springs().iter().all(|s| s.is_settled())
     }
 }
 
@@ -255,23 +199,14 @@ mod tests {
     }
 
     #[test]
-    fn drag_gestures_morph_notch_and_tuck() {
-        // Drag notch down slightly -> detaches to floating
-        let (p, sh) = evaluate_vertical_drag(IslandPose::Compact, IslandShape::Notch, true, 36.0);
-        assert_eq!(p, IslandPose::Compact);
-        assert_eq!(sh, IslandShape::Floating);
-
-        // Push floating up slightly -> snaps back to notch
-        let (p, sh) = evaluate_vertical_drag(IslandPose::Compact, IslandShape::Floating, true, -30.0);
-        assert_eq!(p, IslandPose::Compact);
-        assert_eq!(sh, IslandShape::Notch);
-
-        // Pull notch up into top edge -> tucks away
-        let (p, _) = evaluate_vertical_drag(IslandPose::Compact, IslandShape::Notch, true, -35.0);
-        assert_eq!(p, IslandPose::Tucked);
-
-        // Pull tucked bump down -> reveals compact
-        let (p, _) = evaluate_vertical_drag(IslandPose::Tucked, IslandShape::Notch, true, 25.0);
-        assert_eq!(p, IslandPose::Compact);
+    fn hiding_leaves_a_strip_along_the_edge_it_sits_on() {
+        let target = |spot: Spot, strip: bool| {
+            let mut m = IslandMotion::new(IslandShape::Floating);
+            m.set_pose(IslandPose::Tucked, IslandShape::Floating, spot, (200.0, 34.0), false, strip);
+            (m.width.target, m.height.target, m.gap.target, m.opacity.target)
+        };
+        assert_eq!(target(Spot::Top, true), (92.0, 5.0, 0.0, 1.0));
+        assert_eq!(target(Spot::Left, true), (5.0, 92.0, 0.0, 1.0));
+        assert_eq!(target(Spot::Bottom, false).3, 0.0);
     }
 }

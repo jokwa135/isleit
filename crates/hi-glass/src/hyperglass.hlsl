@@ -13,8 +13,16 @@ cbuffer GlassCB : register(b0)
     float4 uShadow;  // x: light angle deg, y: shadow opacity, z: shadow offset Y CSS px, w: shadow spread CSS px
     float4 uTint;    // rgb: tint color, a: tint alpha
     float4 uSub;     // xy: shape center offset from window center (device px), z: notch_factor (0=floating, 1=notch), w: opacity
-    float4 uPass;    // xy: src texel size (down pass), zw: output size px (down pass)
+    float4 uPass;    // down pass: xy src texel size, zw output size px. glass pass: x beam phase, y beam strength, z solid look
     float4 uGlow;    // rgb: silhouette glow color (0..1), w: enabled/strength (0=off, 1=on)
+    float4 uCorners; // corner radii CSS px: top left, top right, bottom right, bottom left
+    float4 uWall;    // xy: screen edge it is bonded to (-1 left/top, 1 right/bottom, 0 none), z: outline point count (0 = rounded box)
+    float4 uBorder;  // rgb: border color, a: border width CSS px
+};
+
+cbuffer OutlineCB : register(b1)
+{
+    float4 uPoints[80]; // two outline points each, CSS px from the shape center
 };
 
 static const float IOR = 1.5;
@@ -73,25 +81,68 @@ float4 PSDown(VSOut i) : SV_Target
     return float4(saturate(sum), 1.0);
 }
 
-// Clean rounded-box SDF with independent top vs bottom corner radii:
-// - Floating (uSub.z = 0): full 360-degree liquid-glass capsule (rTop = rBottom).
-// - Notch (uSub.z = 1): flush top edge (rTop = 0) with smooth rounded bottom corners, zero seams.
-float sdIsland(float2 p, float2 b, float rBottom, float rTop)
+float2 outlinePoint(uint i)
 {
-    float r = (p.y < 0.0) ? rTop : rBottom;
-    r = min(r, min(b.x, b.y));
-    float2 q = abs(p) - (b - r);
+    float4 pair = uPoints[i >> 1];
+    return (i & 1) ? pair.zw : pair.xy;
+}
+
+// Distance to the free-form outline used while the island is dragged, bent or morphing.
+// Returns (distance, outward direction).
+float3 sdOutline(float2 p)
+{
+    uint count = (uint)uWall.z;
+    float best = 1e12;
+    float2 toP = float2(0.0, 1.0);
+    float side = 1.0;
+    float2 a = outlinePoint(count - 1);
+    [loop] for (uint i = 0; i < count; i++)
+    {
+        float2 b = outlinePoint(i);
+        float2 e = a - b;
+        float2 w = p - b;
+        float2 d = w - e * saturate(dot(w, e) / max(dot(e, e), 1e-8));
+        float dd = dot(d, d);
+        if (dd < best) { best = dd; toP = d; }
+        bool3 c = bool3(p.y >= b.y, p.y < a.y, e.x * w.y > e.y * w.x);
+        if (all(c) || !any(c)) side = -side;
+        a = b;
+    }
+    float len = sqrt(best);
+    return float3(side * len, (len > 1e-3) ? (toP / len) * side : float2(0.0, 1.0));
+}
+
+// Rounded box with its own radius per corner, so the corners on a screen edge can be square.
+float sdBox(float2 p)
+{
+    float2 pick = (p.x < 0.0) ? uCorners.xw : uCorners.yz;
+    float r = min((p.y < 0.0) ? pick.x : pick.y, min(uShape.x, uShape.y));
+    float2 q = abs(p) - (uShape.xy - r);
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-float2 sdIslandGrad(float2 p, float2 b, float rBottom, float rTop)
+float sdIsland(float2 p)
 {
+    return (uWall.z > 0.5) ? sdOutline(p).x : sdBox(p);
+}
+
+float2 sdIslandGrad(float2 p)
+{
+    if (uWall.z > 0.5) return sdOutline(p).yz;
     const float eps = 0.5;
-    float dx = sdIsland(p + float2(eps, 0.0), b, rBottom, rTop) - sdIsland(p - float2(eps, 0.0), b, rBottom, rTop);
-    float dy = sdIsland(p + float2(0.0, eps), b, rBottom, rTop) - sdIsland(p - float2(0.0, eps), b, rBottom, rTop);
-    float2 g = float2(dx, dy);
+    float2 g = float2(
+        sdBox(p + float2(eps, 0.0)) - sdBox(p - float2(eps, 0.0)),
+        sdBox(p + float2(0.0, eps)) - sdBox(p - float2(0.0, eps)));
     float len = length(g);
     return (len > 1e-4) ? (g / len) : float2(0.0, 1.0);
+}
+
+// 0 at a screen edge the island is bonded to, 1 from `range` px inside it.
+float bondMask(float2 p, float range)
+{
+    float2 d = uShape.xy - uWall.xy * p;
+    float2 m = lerp(float2(1.0, 1.0), smoothstep(0.0, range, d), abs(uWall.xy) * saturate(uSub.z));
+    return m.x * m.y;
 }
 
 // Ported from libraries.dev BorderBeamKit (borderPathCoord): arc-length perimeter coordinate.
@@ -151,10 +202,7 @@ float4 PSGlass(VSOut i) : SV_Target
     float2 centerPx = uWin.xy * 0.5 + uSub.xy;
     float2 pCss = (winPx - centerPx) / s;
 
-    float rBottom = min(uShape.z, min(uShape.x, uShape.y));
-    float rTop = lerp(rBottom, 0.0, saturate(uSub.z));
-
-    float dist = sdIsland(pCss, uShape.xy, rBottom, rTop);
+    float dist = sdIsland(pCss);
 
     // Anti-aliased coverage mask
     float aa = 0.75 / s;
@@ -165,16 +213,15 @@ float4 PSGlass(VSOut i) : SV_Target
     if (uShadow.y > 0.001 && dist > -aa)
     {
         float2 sp = pCss - float2(0.0, uShadow.z);
-        float sdist = max(sdIsland(sp, uShape.xy, rBottom, rTop), 0.0);
+        float sdist = max(sdIsland(sp), 0.0);
         float spread = max(uShadow.w, 1.0);
         float falloff = exp(-(sdist * sdist) / (0.35 * spread * spread));
         shadowAlpha = uShadow.y * falloff * (1.0 - inside) * uSub.w;
     }
 
-    // In Notch mode (uSub.z = 1), suppress glow & rim along the top edge so it stays flush with the screen bezel
-    float distFromTop = pCss.y + uShape.y;
-    float notchTopGlowMask = lerp(1.0, smoothstep(0.0, 12.0, distFromTop), saturate(uSub.z));
-    float notchTopRimMask = lerp(1.0, smoothstep(0.0, 6.0, distFromTop), saturate(uSub.z));
+    // A bonded edge (uSub.z = 1) gets no glow or rim, so it stays flush with the screen bezel
+    float notchTopGlowMask = bondMask(pCss, 12.0);
+    float notchTopRimMask = bondMask(pCss, 6.0);
 
     float outerGlowA = 0.0;
     if (uGlow.w > 0.001 && dist > -aa)
@@ -191,6 +238,20 @@ float4 PSGlass(VSOut i) : SV_Target
         return float4(outRgb, outA);
     }
 
+    // Solid look: one opaque color with a hairline edge
+    if (uPass.z > 0.5)
+    {
+        float edge = exp(-pow(max(-dist, 0.0) / 0.8, 2.0)) * 0.11 * notchTopRimMask;
+        float ink = (dot(uTint.rgb, LUMA_W) < 0.5) ? 1.0 : 0.0;
+        float sa = inside * uSub.w;
+        if (uBorder.a > 0.01)
+        {
+            float stroke = smoothstep(-uBorder.a - aa, -uBorder.a + aa, dist) * bondMask(pCss, uBorder.a + 1.0);
+            return float4(lerp(uTint.rgb, uBorder.rgb, stroke) * sa, saturate(sa + shadowAlpha * (1.0 - sa)));
+        }
+        return float4(lerp(uTint.rgb, float3(ink, ink, ink), edge) * sa, saturate(sa + shadowAlpha * (1.0 - sa)));
+    }
+
     // Bezel refraction profile (squircle-like optical thickness along rim)
     float shortSide = min(uShape.x, uShape.y) * 2.0;
     float bezel = min(shortSide * uOptics.y, uOptics.z);
@@ -201,7 +262,7 @@ float4 PSGlass(VSOut i) : SV_Target
     // Smooth dome slope near edge, flat in center
     float slope = (1.0 - t);
     slope = slope * slope * (3.0 - 2.0 * slope);
-    float2 normal2 = sdIslandGrad(pCss, uShape.xy, rBottom, rTop);
+    float2 normal2 = sdIslandGrad(pCss);
 
     // Snell-inspired displacement in CSS px
     float bendStrength = uOptics.x * (IOR - 1.0) * 18.0;
@@ -262,8 +323,8 @@ float4 PSGlass(VSOut i) : SV_Target
     // Traveling Border Beam specular highlight (ported from libraries.dev BorderBeam)
     if (uPass.y > 0.005)
     {
-        float3 bp = borderPathCoord(pCss, uShape.xy, rBottom);
-        float sFrac = frac(bp.x / bp.z);
+        float3 bp = borderPathCoord(pCss, uShape.xy, min(uShape.z, min(uShape.x, uShape.y)));
+        float sFrac = (uWall.z > 0.5) ? frac(atan2(pCss.x, -pCss.y) / 6.2831853) : frac(bp.x / bp.z);
         float d1 = abs(frac(sFrac - uPass.x + 0.5) - 0.5);
         float d2 = abs(frac(sFrac - uPass.x) - 0.5);
         float beamA = exp(-pow(d1 / 0.085, 2.0));

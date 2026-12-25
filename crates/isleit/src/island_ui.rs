@@ -5,32 +5,44 @@
 //! 60fps spring & odometer motion, WASAPI-reactive spectrum, and crisp vector iconography.
 
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{Local, Timelike, Utc};
 use hi_core::focus::FocusPhase;
-use hi_core::physics::{IslandPose, Spring};
-use hi_core::settings::{AmbientNoise, IslandShape, NavStyle};
-use hi_glass::canvas::{Canvas, Color, FontWeight, GlassKind, TextAlign};
+use hi_core::dock::{Outline, Phase, Rect, corner_outline};
+use hi_core::physics::{IslandPose, Spring, compact_look};
+use hi_core::settings::{AmbientNoise, MAX_LEN, MAX_SIDE, MIN_LEN, NavStyle, PANEL_ZOOM};
+use hi_core::stores::{ClipItem, NoteItem, NotificationItem, ShelfItem};
+use hi_glass::canvas::{Canvas, Color, FontWeight, TextAlign};
+use jiff::{Timestamp, ZonedDateTime};
 
 use crate::components::{
     BarTone, PillStyle, draw_circle_danger_btn, draw_circle_glass_btn, draw_divider,
-    draw_dock_capsule, draw_dock_lens, draw_dock_tab_hover, draw_dropzone, draw_focus_ring_mini,
+    draw_dock_capsule, draw_dock_lens, draw_dock_tab_hover, draw_dropzone,
     draw_focus_tip_orb, draw_focus_well, draw_glass_card, draw_glass_pill_btn, draw_glass_slider,
     draw_grabber, draw_hud_toast, draw_input_field, draw_island_wash, draw_media_tile,
-    draw_mini_clock, draw_nav_dot, draw_nav_dot_active, draw_peripheral_icon, draw_play_disc,
+    draw_nav_dot, draw_nav_dot_active, draw_peripheral_icon, draw_play_disc,
     draw_progress_bar, draw_row_hover, draw_scrollbar_thumb, draw_sparkline, draw_spectrum_bars,
     draw_status_led, draw_tabular_time, draw_watch_dial, icons, tab_icon,
 };
+use crate::compact::Live;
+use crate::avatar::Avatar;
+use crate::motion::{ListMotion, MAX_STEP, PageSwitch, Row};
+use crate::pages::{Choice, Field};
+use crate::place::Place;
 use crate::state::{IslandRuntime, WidgetTab};
-use crate::theme::{Palette, lerp_color};
+use crate::theme::{Palette, lerp_color, max_radius};
+use crate::volume::{self, VolumeMotion};
 
-pub const WINDOW_W: f32 = 480.0;
-pub const WINDOW_H: f32 = 316.0;
 const EXPANDED_W: f32 = 440.0;
+const PEEK_OPACITY: f32 = 0.25;
+/// Height of the screen section around its picture.
+const SCREEN_HEAD: f32 = 50.0;
+/// How close to an edge the pointer grabs it.
+const GRIP: f32 = 9.0;
 
-fn format_hm(hour24: u32, minute: u32, clock_12h: bool) -> (String, Option<&'static str>) {
+pub fn format_hm(hour24: i8, minute: i8, clock_12h: bool) -> (String, Option<&'static str>) {
     if clock_12h {
         let mer = if hour24 >= 12 { "PM" } else { "AM" };
         let h12 = match hour24 % 12 {
@@ -83,8 +95,64 @@ pub enum IslandAction {
     InboxReadAll,
     InboxClear,
     InboxDismiss(u64),
-    InboxMarkRead(u64),
+    /// Goes to what the notification is about.
+    InboxOpen(u64),
     LaunchPlugin(String),
+    /// The avatar: starts or ends talking with Tandem.
+    FaceClicked,
+    AssistOpen,
+    AssistTalk(bool),
+    AssistMute,
+    AssistStop,
+    AssistDecide(String, bool),
+    /// The request is too long for where it was shown.
+    AssistReview,
+    AssistNextAgent,
+    Type(Field),
+    Submit,
+    DropTo(Choice),
+    ScreenShow(isize),
+    ScreenPickFile,
+    /// Opens an app or pinned page from the Screen section's home.
+    ScreenGo(String),
+    ScreenList,
+    ScreenBack,
+    /// Pins the open page to the home, or takes it off.
+    ScreenPin,
+    ScreenOpen,
+    ScreenClose,
+}
+
+/// Edge of the island that resizes it when dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grip {
+    /// An end of the island or of an L's arm along the top or bottom.
+    Along,
+    /// An end along the left or right.
+    Down,
+    /// Free corner of the open panel; true when dragging down and to the right grows it.
+    Panel(bool),
+}
+
+/// A press that may still become a drag.
+#[derive(Clone, Copy, Debug)]
+pub struct Press {
+    pub at: (f32, f32),
+    /// Set once it moved far enough not to be a click.
+    pub moved: bool,
+    pub kind: PressKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PressKind {
+    /// The closed island or the grabber: carries the island away.
+    Carry,
+    /// Resizing, with the size it started from.
+    Resize(Grip, f32),
+    /// A list row, swiped sideways to remove it. Holds its key.
+    Row(u64),
+    /// Empty space in the panel, swiped to change section.
+    Page,
 }
 
 #[derive(Clone, Debug)]
@@ -104,23 +172,84 @@ pub enum SliderKind {
     MediaSeek,
 }
 
+/// Copy of a list item, so its row can still be drawn after the item is gone.
+#[derive(Debug)]
+enum RowData {
+    Shelf(ShelfItem),
+    /// Item and its index in the clipboard store.
+    Clip(ClipItem, Option<usize>),
+    Note(NoteItem),
+    Inbox(NotificationItem),
+}
+
+/// What swiping a row away does. Shelf rows are dragged out as files instead.
+fn removal(data: &RowData) -> Option<IslandAction> {
+    match data {
+        RowData::Shelf(_) => None,
+        RowData::Clip(i, _) => Some(IslandAction::RemoveClip(i.id.clone())),
+        RowData::Note(n) => Some(IslandAction::NoteDelete(n.id.clone())),
+        RowData::Inbox(n) => Some(IslandAction::InboxDismiss(n.id)),
+    }
+}
+
+fn row_key(id: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub struct IslandUi {
+    pub place: Place,
+    pub avatar: Avatar,
+    pub volume: VolumeMotion,
+    /// How far the island has gathered itself up to be carried, 0 to 1.
+    pub travel: f32,
+    /// The island's edge while it is bent, moving or changing into a panel.
+    pub outline: Option<Outline>,
+    /// Resting box of the island without its hover and press changes.
+    pub rest: Rect,
+    /// The second live thing, 0 when it is inside the island and 1 when it is out.
+    pub bubble: Spring,
+    pub bubble_shows: Option<Live>,
+    pub press: Option<Press>,
+    pub grip: Option<Grip>,
+    pub typing: Option<Field>,
+    pub draft: String,
+    /// Where the live picture goes, in window CSS px.
+    pub screen_body: Option<Rect>,
+    /// Idle motion is off in Windows' settings.
+    pub still: bool,
+    started: Instant,
+    /// Rows drawn last, for swiping: key, top, bottom and what removing it does.
+    row_spans: Vec<(u64, f32, f32, IslandAction)>,
+    zoom: f32,
+    /// Row being swiped and how far it has moved, in panel units.
+    pub swipe: Option<(u64, f32)>,
     pub hovered: bool,
     pub pressing: bool,
     pub manually_hidden: bool,
+    /// See-through and click-through, started by Ctrl over the island.
+    pub peeking: bool,
+    pub peek_until: Option<Instant>,
     pub hidden_at: Option<Instant>,
+    /// Hidden by pushing it into the edge, so it waits for the pointer to leave before it can wake.
+    pub wait_for_leave: bool,
     pub fullscreen_tucked: bool,
     pub cursor_css: (f32, f32),
+    /// The pointer anywhere on screen and the avatar, in window CSS px, so it can look at it.
+    pub pointer: Option<(f32, f32)>,
+    pub face_at: (f32, f32),
     pub anim_phase: f32,
     pub clock_phase: f32,
     pub beam_phase: f32,
     pub time_secs: f32,
-    pub last_min: u32,
-    pub last_sec: u32,
+    pub last_min: i8,
+    pub last_sec: i8,
     pub min_flip: f32,
     pub sec_flip: f32,
     pub expand_alpha: Spring,
-    pub tab_slide: Spring,
+    /// Leaving sections keep their list scroll and rows.
+    tab_switch: PageSwitch<WidgetTab, (usize, ListMotion<RowData>)>,
     pub tab_pill_local_x: Spring,
     pub tab_pill_w: Spring,
     pub dot_marker_y: Spring,
@@ -128,6 +257,8 @@ pub struct IslandUi {
     pub tab_scroll_idx: usize,
     pub list_scroll: usize,
     pub list_max_scroll: usize,
+    rows: ListMotion<RowData>,
+    rows_dt: f32,
     pub cpu_smooth: Spring,
     pub ram_smooth: Spring,
     pub vol_smooth: Spring,
@@ -135,20 +266,16 @@ pub struct IslandUi {
     pub ram_history: VecDeque<f32>,
     pub spectrum: [f32; 12],
     pub feedback_pill: Option<(String, Instant)>,
-    pub note_editing: bool,
-    pub note_draft: String,
     pub last_active_at: Instant,
     pub unhovered_at: Option<Instant>,
-    pub drag_start_y: Option<f32>,
-    pub drag_current_dy: f32,
     pub active_slider: Option<(SliderKind, f32, f32)>,
     pub hits: Vec<HitTarget>,
     pub pill_rect: (f32, f32, f32, f32),
 }
 
 impl IslandUi {
-    pub fn new() -> Self {
-        let now = Local::now();
+    pub fn new(place: Place) -> Self {
+        let now = ZonedDateTime::now();
         let mut cpu_history = VecDeque::with_capacity(28);
         let mut ram_history = VecDeque::with_capacity(28);
         for _ in 0..24 {
@@ -156,22 +283,45 @@ impl IslandUi {
             ram_history.push_back(0.0);
         }
         Self {
+            place,
+            avatar: Avatar::default(),
+            volume: VolumeMotion::default(),
+            travel: 0.0,
+            outline: None,
+            rest: Rect::new(0.0, 0.0, 208.0, 34.0),
+            bubble: Spring::new(0.0, 260.0, 21.0),
+            bubble_shows: None,
+            press: None,
+            grip: None,
+            typing: None,
+            draft: String::new(),
+            screen_body: None,
+            still: false,
+            started: Instant::now(),
+            row_spans: Vec::new(),
+            zoom: 1.0,
+            swipe: None,
             hovered: false,
             pressing: false,
             manually_hidden: false,
+            peeking: false,
+            peek_until: None,
             hidden_at: None,
+            wait_for_leave: false,
             fullscreen_tucked: false,
             cursor_css: (-100.0, -100.0),
+            pointer: None,
+            face_at: (0.0, 0.0),
             anim_phase: 0.0,
             clock_phase: 0.0,
             beam_phase: 0.0,
-            time_secs: now.second() as f32 + (now.timestamp_subsec_nanos() as f32 / 1e9),
+            time_secs: now.second() as f32 + (now.subsec_nanosecond() as f32 / 1e9),
             last_min: now.minute(),
             last_sec: now.second(),
             min_flip: 1.0,
             sec_flip: 1.0,
             expand_alpha: Spring::new(0.0, 340.0, 26.0),
-            tab_slide: Spring::new(0.0, 420.0, 28.0),
+            tab_switch: PageSwitch::default(),
             tab_pill_local_x: Spring::new(22.0, 480.0, 29.0),
             tab_pill_w: Spring::new(62.0, 480.0, 29.0),
             dot_marker_y: Spring::new(0.0, 280.0, 32.0),
@@ -179,6 +329,8 @@ impl IslandUi {
             tab_scroll_idx: 0,
             list_scroll: 0,
             list_max_scroll: 0,
+            rows: ListMotion::default(),
+            rows_dt: 0.0,
             cpu_smooth: Spring::new(0.0, 220.0, 24.0),
             ram_smooth: Spring::new(0.0, 220.0, 24.0),
             vol_smooth: Spring::new(0.5, 320.0, 26.0),
@@ -186,16 +338,26 @@ impl IslandUi {
             ram_history,
             spectrum: [0.08; 12],
             feedback_pill: None,
-            note_editing: false,
-            note_draft: String::new(),
             last_active_at: Instant::now(),
             unhovered_at: None,
-            drag_start_y: None,
-            drag_current_dy: 0.0,
             active_slider: None,
             hits: Vec::with_capacity(48),
             pill_rect: (136.0, 8.0, 208.0, 34.0),
         }
+    }
+
+    pub fn is_noting(&self) -> bool {
+        self.typing == Some(Field::Note)
+    }
+
+    pub fn stop_typing(&mut self) {
+        self.typing = None;
+        self.draft.clear();
+    }
+
+    /// Seconds since the app started, for the drag's speed.
+    pub fn now(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
     }
 
     pub fn set_feedback(&mut self, msg: &str) {
@@ -215,17 +377,22 @@ impl IslandUi {
 
     pub fn switch_tab(&mut self, rt: &mut IslandRuntime, tab: WidgetTab, dir: f32) {
         if rt.active_tab != tab {
+            let list = (self.list_scroll, std::mem::take(&mut self.rows));
+            if rt.pose == IslandPose::Expanded {
+                self.tab_switch.start(rt.active_tab, list, dir);
+                rt.motion.calm_height();
+            }
             rt.active_tab = tab;
             self.list_scroll = 0;
             self.list_max_scroll = 0;
-            if tab != WidgetTab::Notes {
-                self.note_editing = false;
+            self.stop_typing();
+            // Each spot opens on the section last used there
+            let spot = format!("{:?}", self.place.spot);
+            if rt.settings.spot_tabs.get(&spot).map(String::as_str) != Some(tab.key()) {
+                rt.settings.spot_tabs.insert(spot, tab.key().into());
+                rt.spot_tabs_changed = true;
             }
-            self.tab_slide.value = dir * 18.0;
-            self.tab_slide.target = 0.0;
-            self.tab_slide.velocity = -dir * 45.0;
             self.ensure_tab_visible(rt);
-            rt.motion.kick_pulse(10.0, 4.0);
         }
     }
 
@@ -265,41 +432,6 @@ impl IslandUi {
         self.tab_scroll_idx = (self.tab_scroll_idx as isize + delta).clamp(0, max_start) as usize;
     }
 
-    pub fn compact_width(&self, rt: &IslandRuntime) -> f32 {
-        if rt.active_toast.is_some() {
-            return 360.0;
-        }
-        let has_media = rt.media.active && rt.media.playing;
-        let has_focus = rt.focus.running;
-        let has_plugin = !rt.live_cards.is_empty();
-        let has_privacy = rt.privacy.mic_in_use || rt.privacy.cam_in_use;
-        let has_unread = rt.inbox.unread_count() > 0;
-        let mut w: f32 = match rt.settings.shape {
-            IslandShape::Minimal => 222.0,
-            IslandShape::Dock => 238.0,
-            _ => 214.0,
-        };
-        if has_media {
-            w += 42.0;
-        }
-        if has_focus {
-            w += 44.0;
-        }
-        if has_plugin {
-            w += 48.0;
-        }
-        if has_privacy {
-            w += 14.0;
-        }
-        if has_unread {
-            w += 44.0;
-        }
-        if rt.settings.clock_12h {
-            w += 20.0;
-        }
-        w.clamp(204.0, 392.0)
-    }
-
     pub fn expanded_size(&self, rt: &IslandRuntime) -> (f32, f32) {
         let mut h = match rt.active_tab {
             WidgetTab::Live => 244.0,
@@ -324,15 +456,24 @@ impl IslandUi {
             WidgetTab::Inbox => 246.0,
             WidgetTab::Plugins => 236.0,
             WidgetTab::Clock => 218.0,
+            WidgetTab::Tandem => 266.0,
+            WidgetTab::Screen => 262.0,
         };
         if rt.settings.nav_style == NavStyle::Dots {
             h = (h - 34.0).max(168.0);
+        }
+        if let (WidgetTab::Screen, Some(_)) = (rt.active_tab, &rt.screen.source) {
+            // The panel takes the picture's shape
+            let pic = (EXPANDED_W - 20.0) / rt.screen.aspect.clamp(0.8, 2.6);
+            h = (pic + SCREEN_HEAD).clamp(170.0, 330.0);
         }
         (EXPANDED_W, h)
     }
 
     pub fn is_settled(&self, rt: &IslandRuntime) -> bool {
         let base = rt.motion.is_settled()
+            && self.place.dock.is_none()
+            && self.bubble.is_settled()
             && self.expand_alpha.is_settled()
             && self.min_flip >= 0.999;
         if rt.pose == IslandPose::Expanded {
@@ -342,7 +483,8 @@ impl IslandUi {
                 self.tab_pill_local_x.is_settled() && self.tab_pill_w.is_settled()
             };
             base && nav_settled
-                && self.tab_slide.is_settled()
+                && !self.tab_switch.is_active()
+                && !self.rows.is_active()
                 && self.gear_angle.is_settled()
                 && self.cpu_smooth.is_settled()
                 && self.ram_smooth.is_settled()
@@ -363,7 +505,7 @@ impl IslandUi {
                 && rt.audio.master_peak > 0.015)
             || rt.active_toast.is_some()
             || self.feedback_pill.is_some()
-            || self.note_editing
+            || self.avatar.is_busy()
     }
 
     pub fn step(&mut self, rt: &mut IslandRuntime, dt: f32) -> bool {
@@ -385,8 +527,8 @@ impl IslandUi {
         }
 
         // Smooth 60fps clock & odometer digit flips (only animate seconds when seconds are visible)
-        let now = Local::now();
-        self.time_secs = now.second() as f32 + (now.timestamp_subsec_nanos() as f32 / 1e9);
+        let now = ZonedDateTime::now();
+        self.time_secs = now.second() as f32 + (now.subsec_nanosecond() as f32 / 1e9);
         if now.minute() != self.last_min {
             self.last_min = now.minute();
             self.min_flip = 0.0;
@@ -411,6 +553,12 @@ impl IslandUi {
         // Reactive audio spectrum (real WASAPI peak + subtle organic harmonic when playing)
         let peak = rt.audio.master_peak.clamp(0.0, 1.0);
         let playing = rt.media.active && rt.media.playing;
+        let shows_volume = rt.pose == IslandPose::Expanded && matches!(rt.active_tab, WidgetTab::Live | WidgetTab::Mixer);
+        let bands = if shows_volume && (peak > 0.01 || playing) { hi_win::spectrum::watch() } else { [0.0; volume::BANDS] };
+        self.volume.style = rt.settings.volume_style;
+        if self.volume.step(dt, if rt.audio.master_muted { 0.0 } else { peak }, &bands) && shows_volume {
+            dirty = true;
+        }
         if playing || peak > 0.01 {
             self.anim_phase = (self.anim_phase + dt * 6.2) % std::f32::consts::TAU;
             dirty = true;
@@ -454,49 +602,94 @@ impl IslandUi {
             self.vol_smooth.snap(vol_t);
         }
 
-        let mut cw = self.compact_width(rt);
-        let es = self.expanded_size(rt);
-        if rt.pose == IslandPose::Compact {
-            if self.hovered {
-                cw += 18.0;
-            }
-            if self.pressing {
-                cw -= 8.0;
-            }
-        }
-        rt.motion.set_pose_sized(rt.pose, rt.settings.shape, cw, es);
-        if rt.pose == IslandPose::Compact {
-            let base_h = match rt.settings.shape {
-                IslandShape::Minimal => 26.0,
-                IslandShape::Dock => 38.0,
-                _ => 34.0,
-            };
-            if self.hovered && !self.pressing {
-                rt.motion.height.set_target(base_h + 3.0);
-            } else if self.pressing {
-                rt.motion.height.set_target((base_h - 2.0).max(22.0));
-            }
-        }
+        dirty |= self.step_place(rt, dt);
+        dirty
+    }
 
-        if self.drag_start_y.is_some() && self.drag_current_dy.abs() > 2.0 {
-            let pull = self.drag_current_dy.clamp(-24.0, 42.0);
-            if rt.pose == IslandPose::Compact {
-                if pull > 0.0 {
-                    let t = (pull / 36.0).clamp(0.0, 1.0);
-                    rt.motion.top_gap.set_target(t * 14.0);
-                    rt.motion.notch_factor.set_target(1.0 - t);
-                } else {
-                    rt.motion.height.set_target((34.0 + pull * 0.7).max(10.0));
-                }
-            }
-        }
-
+    /// Moves, sizes and shapes the island. Returns true while anything changes.
+    fn step_place(&mut self, rt: &mut IslandRuntime, dt: f32) -> bool {
         let was_settled = self.is_settled(rt);
+        let zoom = rt.settings.panel_zoom.clamp(PANEL_ZOOM.0, PANEL_ZOOM.1);
+        self.zoom = zoom;
+        let (thick, ..) = compact_look(rt.settings.shape);
+        let mut say_panel = false;
+        let size = if rt.pose == IslandPose::Expanded {
+            let (w, h) = self.expanded_size(rt);
+            (w * zoom, h * zoom)
+        } else {
+            let (w, h, panel) = self.compact_size(rt);
+            say_panel = panel;
+            // It leans toward the pointer a little, and gives under a press
+            let grow = if self.press.is_some() { -4.0 } else if self.hovered { 5.0 } else { 0.0 };
+            if panel || self.place.spot.is_corner() || self.place.spot.is_side() { (w, h) } else { (w + grow * 2.0, h + grow * 0.6) }
+        };
+
+        let flat_len = self.flat_len(rt);
+        let landed = self.place.step(&rt.settings, flat_len, dt);
+        let moving = self.place.dock.as_ref().map(|d| d.phase);
+        let carried = matches!(moving, Some(Phase::Held | Phase::Falling));
+        self.travel = (self.travel + dt / 0.16 * if carried { 1.0 } else { -1.0 }).clamp(0.0, 1.0);
+        if let Some(l) = landed {
+            rt.settings.spot = l.spot;
+            rt.settings.screen = l.screen;
+            rt.place_changed = true;
+            if l.rescale {
+                rt.relayout = true;
+            }
+            let key = format!("{:?}", l.spot);
+            // Whatever is playing on the Screen section comes along
+            if rt.screen.source.is_none()
+                && let Some(tab) = rt.settings.spot_tabs.get(&key).and_then(|t| WidgetTab::from_name(t))
+                && rt.enabled_tabs().contains(&tab)
+            {
+                rt.active_tab = tab;
+                self.list_scroll = 0;
+            }
+        }
+
+        let strip = rt.settings.peek_strip && !self.fullscreen_tucked && !self.manually_hidden;
+        let panel = rt.pose == IslandPose::Expanded || say_panel;
+        rt.motion.set_pose(rt.pose, rt.settings.shape, self.place.spot, size, panel, strip);
+        let round = max_radius(&rt.settings);
+        rt.motion.corner_radius.target = rt.motion.corner_radius.target.min(round);
+        if self.peeking {
+            rt.motion.opacity.set_target(PEEK_OPACITY);
+        }
+        if let Some(d) = self.place.dock.as_ref().filter(|d| d.phase != Phase::Rest) {
+            // While it moves, its own motion shapes it; the springs wait where it will come to rest
+            let spot = d.place.spot;
+            let (w, h) = if spot.is_corner() {
+                crate::place::dims(&rt.settings).arms
+            } else if spot.is_side() {
+                (thick.max(34.0) + 4.0, rt.settings.side_len)
+            } else {
+                (d.flat_width(), thick)
+            };
+            rt.motion.width.snap(w);
+            rt.motion.height.snap(h);
+            rt.motion.arm.snap(thick);
+            rt.motion.fill.snap(0.0);
+            rt.motion.notch_factor.snap(0.0);
+            rt.motion.corner_radius.snap((w.min(h) * 0.5).min(round));
+        }
+
         rt.motion.step(dt);
-        self.expand_alpha
-            .set_target(if rt.pose == IslandPose::Expanded { 1.0 } else { 0.0 });
+        self.expand_alpha.set_target(if rt.pose == IslandPose::Expanded { 1.0 } else { 0.0 });
         self.expand_alpha.step(dt);
-        self.tab_slide.step(dt);
+        self.tab_switch.step(dt);
+        self.rows_dt = (self.rows_dt + dt.min(MAX_STEP)).min(0.05);
+        if rt.pose != IslandPose::Expanded {
+            self.tab_switch.cancel();
+            self.rows = ListMotion::default();
+            self.screen_body = None;
+        }
+        if self.wants_bubble(rt) {
+            self.bubble_shows = self.lives(rt).get(1).copied();
+            self.bubble.set_target(1.0);
+        } else {
+            self.bubble.set_target(0.0);
+        }
+        self.bubble.step(dt);
         self.tab_pill_local_x.step(dt);
         self.tab_pill_w.step(dt);
         self.dot_marker_y.step(dt);
@@ -504,15 +697,161 @@ impl IslandUi {
         self.cpu_smooth.step(dt);
         self.ram_smooth.step(dt);
         self.vol_smooth.step(dt);
-        let now_settled = self.is_settled(rt);
 
-        let w = rt.motion.width.value;
-        let h = rt.motion.height.value;
-        let x = (WINDOW_W - w) * 0.5;
-        let y = rt.motion.top_gap.value;
-        self.pill_rect = (x, y, w, h);
+        let m = &rt.motion;
+        // The springs overshoot when a panel closes into a small dot, which must not pinch it to a sliver
+        let least = if rt.pose == IslandPose::Tucked { 2.0 } else { thick * 0.85 };
+        let rest = self.place.rest_rect(m.width.value.max(least), m.height.value.max(least), m.gap.value);
+        self.rest = rest;
+        let fill = m.fill.value.clamp(0.0, 1.0);
+        self.outline = if moving.is_some() && self.place.dock.is_some() {
+            self.place.outline()
+        } else if self.place.spot.is_corner() && fill < 0.995 {
+            // The L fills out into a panel, or the panel drains back into the L
+            let grow = |full: f32| m.arm.value + (full - m.arm.value) * fill;
+            let end = hi_core::dock::END_RADIUS + (m.corner_radius.value - hi_core::dock::END_RADIUS) * fill;
+            let square = 1.0 - m.notch_factor.value.clamp(0.0, 1.0);
+            Some(corner_outline(
+                self.place.spot,
+                rest,
+                (grow(rest.w), grow(rest.h)),
+                (hi_core::dock::BEND_RADIUS * square).min(round),
+                end.max(0.0).min(round),
+            ))
+        } else {
+            None
+        };
+        self.pill_rect = match &self.outline {
+            Some(o) => {
+                let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for p in o {
+                    (l, t, r, b) = (l.min(p[0]), t.min(p[1]), r.max(p[0]), b.max(p[1]));
+                }
+                (l, t, r - l, b - t)
+            }
+            None => (rest.x, rest.y, rest.w, rest.h),
+        };
 
-        dirty || !was_settled || !now_settled
+        let shown = rt.pose != IslandPose::Tucked && !self.manually_hidden;
+        let who = rt.assist.shown();
+        let toward = shown.then(|| {
+            let (x, y) = self.face_at;
+            self.pointer.map(|(cx, cy)| (cx - x, cy - y))
+        });
+        // Its breathing is less than a pixel on the closed island, so it is drawn less often there
+        let fps = if rt.pose == IslandPose::Expanded { 20.0 } else { 10.0 };
+        let face_moved =
+            shown && rt.settings.face && rt.assist.online && self.avatar.step(dt, who, rt.assist.level, toward.flatten(), fps, self.still);
+
+        face_moved || carried || !was_settled || !self.is_settled(rt)
+    }
+
+    /// Whether a point is on the island, its bubble, or the strip that brings it back.
+    pub fn covers(&self, rt: &IslandRuntime, x: f32, y: f32) -> bool {
+        if rt.pose == IslandPose::Tucked {
+            return self.place.wakes(x, y);
+        }
+        if self.bubble_rect(rt).is_some_and(|b| b.contains(x, y)) {
+            return true;
+        }
+        let (px, py, pw, ph) = self.pill_rect;
+        let near = x >= px - 4.0 && x <= px + pw + 4.0 && y >= py - 3.0 && y <= py + ph + 4.0;
+        match &self.outline {
+            // The space inside the bend of an L belongs to the desktop
+            Some(o) if near => [(0.0, 0.0), (3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)]
+                .iter()
+                .any(|d| hi_core::dock::outline_contains(o, x + d.0, y + d.1)),
+            _ => near,
+        }
+    }
+
+    /// The edge under the pointer that would resize the island.
+    pub fn grip_at(&self, rt: &IslandRuntime, x: f32, y: f32) -> Option<Grip> {
+        let r = self.rest;
+        if self.place.dock.is_some() || rt.pose == IslandPose::Tucked || !self.covers(rt, x, y) {
+            return None;
+        }
+        let spot = self.place.spot;
+        let (wx, wy) = spot.walls();
+        if rt.pose == IslandPose::Expanded {
+            let bottom = wy <= 0.0;
+            let in_y = if bottom { y > r.y + r.h - 16.0 } else { y < r.y + 16.0 };
+            let right = wx <= 0.0 && x > r.x + r.w - 16.0;
+            let left = wx >= 0.0 && x < r.x + 16.0;
+            return (in_y && (left || right)).then_some(Grip::Panel(right == bottom));
+        }
+        if self.say(rt).is_some() {
+            return None;
+        }
+        let (near_l, near_r) = (x < r.x + GRIP, x > r.x + r.w - GRIP);
+        let (near_t, near_b) = (y < r.y + GRIP, y > r.y + r.h - GRIP);
+        let along = if spot.is_corner() { if wx < 0.0 { near_r } else { near_l } } else { !spot.is_side() && (near_l || near_r) };
+        let down = if spot.is_corner() { if wy < 0.0 { near_b } else { near_t } } else { spot.is_side() && (near_t || near_b) };
+        if along { Some(Grip::Along) } else { down.then_some(Grip::Down) }
+    }
+
+    pub fn grip_size(&self, rt: &IslandRuntime, grip: Grip) -> f32 {
+        let corner = self.place.spot.is_corner();
+        match grip {
+            Grip::Along if corner => rt.settings.arms.0,
+            Grip::Down if corner => rt.settings.arms.1,
+            Grip::Along => self.flat_len(rt),
+            Grip::Down => rt.settings.side_len,
+            Grip::Panel(_) => rt.settings.panel_zoom,
+        }
+    }
+
+    /// Resizes the island while a grip is dragged from `from` to `(x, y)`.
+    pub fn resize(&self, rt: &mut IslandRuntime, grip: Grip, start: f32, from: (f32, f32), x: f32, y: f32) {
+        let r = self.rest;
+        let (wx, wy) = self.place.spot.walls();
+        // Away from the edge it sits on grows it; a centered island grows at both ends
+        let pull = |wall: f32, v: f32, from: f32, mid: f32| match wall {
+            w if w < 0.0 => v - from,
+            w if w > 0.0 => from - v,
+            _ => ((v - mid).abs() - (from - mid).abs()) * 2.0,
+        };
+        let dx = pull(wx, x, from.0, r.x + r.w * 0.5);
+        let dy = pull(wy, y, from.1, r.y + r.h * 0.5);
+        let s = &mut rt.settings;
+        let corner = self.place.spot.is_corner();
+        match grip {
+            Grip::Along if corner => s.arms.0 = (start + dx).clamp(MIN_LEN, MAX_SIDE),
+            Grip::Down if corner => s.arms.1 = (start + dy).clamp(MIN_LEN, MAX_SIDE),
+            Grip::Along => {
+                let natural = self.natural_width(rt);
+                let len = (start + dx).clamp(MIN_LEN, MAX_LEN);
+                // Close to the length its contents need, it goes back to fitting them
+                rt.settings.compact_len = if (len - natural).abs() < 8.0 { 0.0 } else { len };
+            }
+            Grip::Down => s.side_len = (start + dy).clamp(MIN_LEN, MAX_SIDE),
+            Grip::Panel(_) => {
+                let (w, h) = self.expanded_size(rt);
+                let grow = (dx / w + dy / h) * 0.5;
+                rt.settings.panel_zoom = (start + grow).clamp(PANEL_ZOOM.0, PANEL_ZOOM.1);
+            }
+        }
+    }
+
+    /// The row under the pointer and what removing it does.
+    pub fn row_at(&self, y: f32) -> Option<(u64, IslandAction)> {
+        let y = y / self.zoom;
+        self.row_spans.iter().find(|r| y >= r.1 && y < r.2).map(|r| (r.0, r.3.clone()))
+    }
+
+    /// The panel is fully open, and neither it nor its section is moving.
+    pub fn panel_is_open(&self, rt: &IslandRuntime) -> bool {
+        rt.pose == IslandPose::Expanded
+            && self.expand_alpha.value > 0.97
+            && rt.motion.width.is_settled()
+            && rt.motion.height.is_settled()
+            && !self.tab_switch.is_active()
+            && self.place.dock.is_none()
+    }
+
+    /// Padding inside a slider's click area, in px.
+    pub fn slider_inset(&self) -> f32 {
+        7.0 * self.zoom
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<HitTarget> {
@@ -526,13 +865,18 @@ impl IslandUi {
 
     pub fn draw(&mut self, c: &mut Canvas<'_>, rt: &IslandRuntime) {
         self.hits.clear();
+        self.row_spans.clear();
         let (px, py, pw, ph) = self.pill_rect;
         let op = (rt.motion.opacity.value * rt.settings.opacity).clamp(0.0, 1.0);
-        if op <= 0.01 || pw < 24.0 || ph < 12.0 {
+        if op <= 0.01 {
             return;
         }
-
         let pal = Palette::from_settings(&rt.settings);
+        c.set_max_radius(max_radius(&rt.settings));
+        if rt.pose == IslandPose::Tucked {
+            self.draw_strip(c, rt, &pal, op);
+            return;
+        }
         let r = rt.motion.corner_radius.value;
         let glow = if rt.settings.font_glow && rt.settings.font_glow_intensity > 0.02 {
             Some((rt.settings.font_glow_rgb(), rt.settings.font_glow_intensity))
@@ -540,291 +884,122 @@ impl IslandUi {
             None
         };
 
-        c.push_clip_round_rect(px, py, pw, ph, r);
+        let surface = Palette::solid_surface(&rt.settings).map_or(pal.surface_wash.with_alpha(0.82 * op), |s| Color::from_rgb_arr(s, op));
+        self.draw_bubble(c, rt, &pal, surface, op * self.bubble.value.clamp(0.0, 1.0));
 
-        // Surface wash + ambient drifting glass light + cursor-tracking radial sheen
-        draw_island_wash(c, px, py, pw, ph, &pal, op * 0.72);
-        let drift_x = px + pw * (0.5 + 0.34 * (self.clock_phase * 0.22).sin());
-        c.fill_radial_glow(drift_x, py + 4.0, (pw * 0.38).max(72.0), Color::rgba(1.0, 1.0, 1.0, 0.04 * op));
-        if self.hovered {
-            let (cx_pos, cy_pos) = self.cursor_css;
-            if cx_pos >= px && cx_pos <= px + pw && cy_pos >= py && cy_pos <= py + ph {
-                c.fill_radial_glow(cx_pos, cy_pos, 96.0, pal.accent.with_alpha(0.09 * op));
+        let clipped = self.outline.is_none();
+        if clipped {
+            c.push_clip_round_rect(px, py, pw, ph, r);
+            // Surface wash + ambient drifting glass light + cursor-tracking radial sheen
+            draw_island_wash(c, px, py, pw, ph, &pal, op * 0.72);
+            let drift_x = px + pw * (0.5 + 0.34 * (self.clock_phase * 0.22).sin());
+            c.fill_radial_glow(drift_x, py + 4.0, (pw * 0.38).max(72.0), Color::rgba(1.0, 1.0, 1.0, 0.04 * op));
+            if self.hovered {
+                let (cx_pos, cy_pos) = self.cursor_css;
+                if cx_pos >= px && cx_pos <= px + pw && cy_pos >= py && cy_pos <= py + ph {
+                    c.fill_radial_glow(cx_pos, cy_pos, 96.0, pal.accent.with_alpha(0.09 * op));
+                }
             }
+        } else {
+            c.push_clip_rect(px, py, pw, ph);
         }
 
         let exp = self.expand_alpha.value.clamp(0.0, 1.0);
         if exp < 0.85 {
             let ca = ((1.0 - exp * 1.45).clamp(0.0, 1.0)) * op;
             if ca > 0.02 {
-                self.draw_compact(c, rt, &pal, glow, px, py, pw, ph, ca);
+                let rest = self.rest;
+                self.draw_compact(c, rt, &pal, glow, rest, ca);
             }
         }
         if exp > 0.08 {
-            let ea = ((exp - 0.08) / 0.92).clamp(0.0, 1.0) * op;
-            let scale = 0.95 + 0.05 * ea;
-            c.set_scale_around(px + pw * 0.5, py + ph * 0.5, scale, scale);
-            self.draw_expanded(c, rt, &pal, glow, px, py, pw, ph, ea);
-            c.reset_transform();
+            // From a corner the panel's contents wait until the L has filled out
+            let room = if self.place.spot.is_corner() { ((rt.motion.fill.value - 0.55) / 0.45).clamp(0.0, 1.0) } else { 1.0 };
+            // Pulled out of the open panel, it carries only its marks
+            let kept = (1.0 - self.travel * 3.0).max(0.0);
+            let ea = ((exp - 0.08) / 0.92).clamp(0.0, 1.0) * op * room * kept;
+            if ea > 0.01 {
+                let z = self.zoom;
+                let first = self.hits.len();
+                let cursor = self.cursor_css;
+                self.cursor_css = (cursor.0 / z, cursor.1 / z);
+                c.set_zoom(z, px + pw * 0.5, py + ph * 0.5, 0.95 + 0.05 * ea.min(1.0));
+                self.draw_expanded(c, rt, &pal, glow, px / z, py / z, pw / z, ph / z, ea);
+                c.reset_transform();
+                self.cursor_css = cursor;
+                for h in &mut self.hits[first..] {
+                    (h.x, h.y, h.w, h.h) = (h.x * z, h.y * z, h.w * z, h.h * z);
+                }
+                if let Some(b) = &mut self.screen_body {
+                    *b = Rect::new(b.x * z, b.y * z, b.w * z, b.h * z);
+                }
+            }
         }
+        self.draw_grip(c, rt, &pal, op);
 
-        c.pop_clip();
+        if clipped {
+            c.pop_clip();
+        } else {
+            c.pop_clip_rect();
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_compact(
-        &mut self,
-        c: &mut Canvas<'_>,
-        rt: &IslandRuntime,
-        pal: &Palette,
-        glow: Option<([f32; 3], f32)>,
-        px: f32,
-        py: f32,
-        pw: f32,
-        ph: f32,
-        alpha: f32,
-    ) {
-        let cy = py + ph * 0.5;
-        let big = pal.big_text.with_alpha(pal.big_text.a * alpha);
-        let small = pal.small_text.with_alpha(pal.small_text.a * alpha);
-        let accent = pal.accent.with_alpha(alpha);
-
-        // Ephemeral Dynamic Island Toast banner with animated countdown underline (clickable)
-        if let Some((toast, expires)) = &rt.active_toast {
-            let dot_col = toast
-                .accent
-                .as_deref()
-                .map(|h| Color::from_hex(h, alpha))
-                .unwrap_or(accent);
-            let pulse = 0.72 + 0.28 * (self.clock_phase * 1.6).sin().abs();
-            if rt.active_toast_tab == Some(WidgetTab::Inbox) {
-                icons::draw(c, icons::BELL, px + 13.0, cy - 6.0, 12.0, dot_col);
-            } else {
-                draw_status_led(c, px + 18.0, cy, 4.2 * pulse, dot_col);
-            }
-            let has_val = !toast.value.trim().is_empty();
-            let title_w = if has_val { pw * 0.40 } else { pw - 44.0 };
-            c.draw_glow_text_font(
-                &pal.display_font,
-                &toast.title,
-                px + 30.0,
-                py,
-                title_w,
-                ph,
-                11.8,
-                FontWeight::SemiBold,
-                big,
-                glow,
-                TextAlign::Left,
-            );
-            if has_val {
-                c.draw_text_font(
-                    &pal.ui_font,
-                    &toast.value,
-                    px + 34.0 + title_w,
-                    py,
-                    pw - 48.0 - title_w,
-                    ph,
-                    11.0,
-                    FontWeight::Medium,
-                    small,
-                    TextAlign::Right,
-                );
-            }
-            let rem = expires
-                .saturating_duration_since(Instant::now())
-                .as_secs_f32()
-                / (toast.duration_ms.max(1) as f32 / 1000.0);
-            let prog = rem.clamp(0.0, 1.0);
-            draw_progress_bar(c, px + 20.0, py + ph - 5.0, pw - 40.0, 2.5, prog, BarTone::Accent, pal, alpha);
-            self.hits.push(HitTarget {
-                x: px,
-                y: py,
-                w: pw,
-                h: ph,
-                action: IslandAction::ToastClicked,
-                slider: None,
-            });
+    /// What is left of a hidden island: a thin strip with a mark when something is unread or running.
+    fn draw_strip(&self, c: &mut Canvas<'_>, rt: &IslandRuntime, pal: &Palette, op: f32) {
+        if !rt.settings.peek_strip || self.manually_hidden || self.fullscreen_tucked {
             return;
         }
-
-        let now = Local::now();
-        let (hhmm, mer) = format_hm(now.hour(), now.minute(), rt.settings.clock_12h);
-        let date = now.format("%a %d").to_string();
-
-        // Left flank: 60fps sweeping analog watch + optional Privacy Mic/Cam LED
-        let left_x = px + 16.0;
-        draw_mini_clock(c, left_x, cy, 6.8, now.hour(), now.minute(), self.time_secs, big, accent, pal.is_dark);
-        let mut date_x = left_x + 13.0;
-        if rt.privacy.mic_in_use || rt.privacy.cam_in_use {
-            let p_col = if rt.privacy.cam_in_use { pal.green } else { pal.danger };
-            let breath = 0.55 + 0.45 * (self.clock_phase * 1.4).sin().abs();
-            draw_status_led(c, left_x + 13.0, cy, 2.8, p_col.with_alpha(breath * alpha));
-            date_x += 10.0;
+        let news = rt.inbox.unread_count() > 0 || !self.lives(rt).is_empty() || !rt.assist.approvals.is_empty();
+        let col = if news { pal.accent.with_alpha(op) } else { pal.big_text.with_alpha(0.30 * op) };
+        let r = self.rest;
+        let (wx, wy) = self.place.spot.walls();
+        if wy != 0.0 {
+            let y = if wy < 0.0 { r.y + 1.4 } else { r.y + r.h - 3.4 };
+            c.fill_round_rect(r.x + r.w * 0.5 - 13.0, y, 26.0, 2.0, 1.0, col);
         }
-        c.draw_text_font(
-            &pal.ui_font,
-            &date,
-            date_x,
-            py,
-            52.0,
-            ph,
-            11.0,
-            FontWeight::Medium,
-            small,
-            TextAlign::Left,
-        );
-
-        // Hero live clock with equal-width tabular cells + mathematically centered hardware colon
-        let colon_a = (0.38 + 0.62 * (0.5 + 0.5 * self.clock_phase.cos())) * alpha;
-        let time_x = if mer.is_some() { px - 9.0 } else { px };
-        let tw = draw_tabular_time(
-            c,
-            &pal.display_font,
-            &hhmm,
-            time_x,
-            py,
-            pw,
-            ph,
-            13.5,
-            FontWeight::Bold,
-            big,
-            accent.with_alpha(colon_a),
-            glow,
-            self.min_flip,
-            1.0,
-            TextAlign::Center,
-        );
-        if let Some(m) = mer {
-            c.draw_text_font(
-                &pal.ui_font,
-                m,
-                time_x + pw * 0.5 + tw * 0.5 + 3.0,
-                py + 1.0,
-                22.0,
-                ph,
-                9.0,
-                FontWeight::SemiBold,
-                small,
-                TextAlign::Left,
-            );
+        if wx != 0.0 && wy == 0.0 {
+            let x = if wx < 0.0 { r.x + 1.4 } else { r.x + r.w - 3.4 };
+            c.fill_round_rect(x, r.y + r.h * 0.5 - 13.0, 2.0, 26.0, 1.0, col);
         }
+    }
 
-        // Right flank: Live Media spectrum OR Focus ring+time OR Live Plugin badge OR live CPU activity pulse
-        let right_x = px + pw - 14.0;
-        let mut right_used_w = 0.0f32;
-        if rt.media.active && rt.media.playing {
-            draw_spectrum_bars(c, right_x - 24.0, cy, 24.0, 13.0, &self.spectrum[..5], accent);
-            right_used_w = 30.0;
-        } else if rt.focus.running {
-            let prog = rt.focus.progress();
-            draw_focus_ring_mini(c, right_x - 7.0, cy, 6.0, pal, alpha);
-            c.draw_liquid_arc(right_x - 7.0, cy, 6.0, -90.0, prog * 360.0, 1.8, accent);
-            draw_tabular_time(
-                c,
-                &pal.display_font,
-                &rt.focus.formatted_remaining(),
-                right_x - 56.0,
-                py,
-                40.0,
-                ph,
-                10.5,
-                FontWeight::SemiBold,
-                big,
-                accent,
-                None,
-                1.0,
-                1.0,
-                TextAlign::Right,
-            );
-            right_used_w = 58.0;
-        } else if let Some(card) = rt.live_cards.first() {
-            let ac = card
-                .accent
-                .as_deref()
-                .map(|h| Color::from_hex(h, alpha))
-                .unwrap_or_else(|| pal.gold.with_alpha(alpha));
-            draw_status_led(c, right_x - 4.0, cy, 3.2, ac);
-            if !card.value.is_empty() {
-                c.draw_text_font(
-                    &pal.display_font,
-                    &card.value,
-                    right_x - 56.0,
-                    py,
-                    46.0,
-                    ph,
-                    10.5,
-                    FontWeight::SemiBold,
-                    small,
-                    TextAlign::Right,
-                );
-                right_used_w = 48.0;
-            } else {
-                right_used_w = 14.0;
+    /// Shows which edge can be dragged to resize.
+    fn draw_grip(&self, c: &mut Canvas<'_>, rt: &IslandRuntime, pal: &Palette, op: f32) {
+        let held = self.press.and_then(|p| if let PressKind::Resize(g, _) = p.kind { Some(g) } else { None });
+        let Some(grip) = held.or(self.grip) else { return };
+        let col = pal.accent.with_alpha(op);
+        let r = self.rest;
+        let (wx, wy) = self.place.spot.walls();
+        let (thick, ..) = compact_look(rt.settings.shape);
+        let (cx, cy) = self.cursor_css;
+        match grip {
+            Grip::Along => {
+                let right = if wx == 0.0 { cx > r.x + r.w * 0.5 } else { wx < 0.0 };
+                let x = if right { r.x + r.w - 6.5 } else { r.x + 4.0 };
+                let mid = if wy > 0.0 { r.y + r.h - thick * 0.5 } else { r.y + thick * 0.5 };
+                c.fill_round_rect(x, mid - 7.0, 2.5, 14.0, 1.25, col);
             }
-        } else if rt.audio.master_peak > 0.02 {
-            draw_spectrum_bars(c, right_x - 22.0, cy, 22.0, 12.0, &self.spectrum[..4], accent);
-            right_used_w = 28.0;
-        } else if rt.inbox.unread_count() == 0 {
-            // Subtle live CPU micro-bar when idle
-            let cpu = self.cpu_smooth.value.clamp(0.05, 1.0);
-            draw_progress_bar(c, right_x - 22.0, cy - 2.5, 18.0, 5.0, cpu, BarTone::Accent, pal, alpha);
-            right_used_w = 26.0;
-        }
-
-        self.hits.push(HitTarget {
-            x: px,
-            y: py,
-            w: pw,
-            h: ph,
-            action: IslandAction::ExpandOrCollapse,
-            slider: None,
-        });
-
-        // Unread notification bell badge (click to open Inbox directly)
-        let unread = rt.inbox.unread_count();
-        if unread > 0 {
-            let badge_txt = if unread > 99 { "99+".to_string() } else { unread.to_string() };
-            let bw = if unread >= 10 { 36.0 } else { 30.0 };
-            let bh = 18.0;
-            let bx = right_x - right_used_w - bw;
-            let by = cy - bh * 0.5;
-            let bhov = self.is_hovered(bx, by, bw, bh);
-            let tint_a = if bhov { 0.72 } else { 0.52 };
-            c.draw_liquid_glass_box(
-                bx,
-                by,
-                bw,
-                bh,
-                bh * 0.5,
-                pal.accent,
-                GlassKind::Jewel,
-                if bhov { 0.75 } else { 0.45 },
-                pal.is_dark,
-                tint_a * alpha,
-            );
-            let badge_fg = Color::rgba(1.0, 0.99, 0.98, alpha);
-            icons::draw(c, icons::BELL, bx + 4.5, by + 3.5, 10.5, badge_fg);
-            c.draw_text_font(
-                &pal.display_font,
-                &badge_txt,
-                bx + 15.0,
-                by,
-                bw - 18.0,
-                bh,
-                9.5,
-                FontWeight::Bold,
-                badge_fg,
-                TextAlign::Center,
-            );
-            self.hits.push(HitTarget {
-                x: bx - 2.0,
-                y: py,
-                w: bw + 4.0,
-                h: ph,
-                action: IslandAction::OpenTab(WidgetTab::Inbox),
-                slider: None,
-            });
+            Grip::Down => {
+                let below = if wy == 0.0 { cy > r.y + r.h * 0.5 } else { wy < 0.0 };
+                let y = if below { r.y + r.h - 6.5 } else { r.y + 4.0 };
+                let w = if self.place.spot.is_corner() { thick } else { r.w };
+                let mid = if wx > 0.0 { r.x + r.w - w * 0.5 } else { r.x + w * 0.5 };
+                c.fill_round_rect(mid - 7.0, y, 14.0, 2.5, 1.25, col);
+            }
+            Grip::Panel(_) => {
+                let right = if wx == 0.0 { cx > r.x + r.w * 0.5 } else { wx < 0.0 };
+                let bottom = wy <= 0.0;
+                let rad = (rt.motion.corner_radius.value - 5.0).max(4.0);
+                let x = if right { r.x + r.w - 5.0 - rad } else { r.x + 5.0 + rad };
+                let y = if bottom { r.y + r.h - 5.0 - rad } else { r.y + 5.0 + rad };
+                let start = match (right, bottom) {
+                    (true, true) => 15.0,
+                    (false, true) => 105.0,
+                    (false, false) => 195.0,
+                    (true, false) => 285.0,
+                };
+                c.draw_arc(x, y, rad, start, 60.0, 2.5, col);
+            }
         }
     }
 
@@ -845,7 +1020,7 @@ impl IslandUi {
         let dots_mode = rt.settings.nav_style == NavStyle::Dots;
         let nav_h = if dots_mode { 0.0 } else { 36.0 };
         let rail_w = if dots_mode { 24.0 } else { 0.0 };
-        let content_x = px + pad + self.tab_slide.value;
+        let content_x = px + pad;
         let content_y = py + 14.0;
         let content_w = if dots_mode {
             pw - pad - rail_w - 14.0
@@ -873,22 +1048,39 @@ impl IslandUi {
             slider: None,
         });
 
-        let slide_a = (1.0 - (self.tab_slide.value.abs() / 24.0)).clamp(0.35, 1.0) * alpha;
-        self.list_max_scroll = 0;
         // Leave room around the content for text and bar halos; the rounded panel clip still bounds them
         c.push_clip_rect(px + pad - 12.0, content_y - 10.0, content_w + 22.0, content_h + 18.0);
-        match rt.active_tab {
-            WidgetTab::Live => self.draw_tab_live(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Media => self.draw_tab_media(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Battery => self.draw_tab_battery(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Focus => self.draw_tab_focus(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Mixer => self.draw_tab_mixer(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Shelf => self.draw_tab_shelf(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Clipboard => self.draw_tab_clips(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Notes => self.draw_tab_notes(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Inbox => self.draw_tab_inbox(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Plugins => self.draw_tab_plugins(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
-            WidgetTab::Clock => self.draw_tab_clock(c, rt, pal, glow, content_x, content_y, content_w, content_h, slide_a),
+        // The dot rail is vertical and the dock horizontal, so sections travel along the same axis
+        let place = |offset: f32| {
+            if dots_mode {
+                (content_x, content_y + offset * (content_h + 18.0))
+            } else {
+                (content_x + offset * (content_w + 22.0), content_y)
+            }
+        };
+        let fade = |offset: f32| PageSwitch::<WidgetTab>::alpha(offset) * alpha;
+        let first_hit = self.hits.len();
+        let mut leaving = std::mem::take(&mut self.tab_switch.leaving);
+        for l in &mut leaving {
+            let offset = self.tab_switch.offset_of(l);
+            if offset.abs() >= 1.0 {
+                continue;
+            }
+            let (x, y) = place(offset);
+            let live = (self.list_scroll, std::mem::take(&mut self.rows), std::mem::take(&mut self.rows_dt));
+            (self.list_scroll, self.rows) = std::mem::take(&mut l.state);
+            self.draw_tab(l.page, c, rt, pal, glow, x, y, content_w, content_h, fade(offset));
+            l.state = (self.list_scroll, std::mem::take(&mut self.rows));
+            (self.list_scroll, self.rows, self.rows_dt) = live;
+        }
+        self.tab_switch.leaving = leaving;
+        self.hits.truncate(first_hit);
+        self.list_max_scroll = 0;
+        let offset = self.tab_switch.offset();
+        let (x, y) = place(offset);
+        self.draw_tab(rt.active_tab, c, rt, pal, glow, x, y, content_w, content_h, fade(offset));
+        if offset.abs() > 0.2 {
+            self.hits.truncate(first_hit);
         }
         c.pop_clip_rect();
 
@@ -897,7 +1089,7 @@ impl IslandUi {
         // Centered floating feedback HUD pill
         if let Some((msg, expires)) = &self.feedback_pill {
             let rem = expires.saturating_duration_since(Instant::now()).as_secs_f32();
-            let fade = (rem / 0.25).clamp(0.0, 1.0) * alpha;
+            let fade = (rem / 0.25).min((1.4 - rem) / 0.12).clamp(0.0, 1.0) * alpha;
             if fade > 0.02 {
                 let tw = c.measure_text_width(&pal.ui_font, msg, 11.0, FontWeight::SemiBold);
                 let fw = (tw + 36.0).clamp(72.0, 140.0);
@@ -935,16 +1127,15 @@ impl IslandUi {
                 slider: None,
             });
 
-            let avail_top = py + 14.0;
-            let avail_bot = gy - 8.0;
+            // Spaced for the shortest section, so the dots stay under the cursor when the height changes
+            let stack_top = py + 14.0;
             let count = tabs.len().max(1);
             let step_y = if count <= 1 {
                 10.0
             } else {
-                ((avail_bot - avail_top - 14.0) / (count - 1) as f32).clamp(8.5, 11.5)
+                (100.0 / (count - 1) as f32).clamp(8.5, 11.5)
             };
             let stack_h = (count.saturating_sub(1) as f32) * step_y + 14.0;
-            let stack_top = avail_top + ((avail_bot - avail_top - stack_h) * 0.5).max(0.0);
             let dot_cx = rail_x + rail_w * 0.5;
 
             let active_idx = tabs.iter().position(|&t| t == rt.active_tab).unwrap_or(0);
@@ -1123,6 +1314,37 @@ impl IslandUi {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_tab(
+        &mut self,
+        tab: WidgetTab,
+        c: &mut Canvas<'_>,
+        rt: &IslandRuntime,
+        pal: &Palette,
+        glow: Option<([f32; 3], f32)>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+    ) {
+        match tab {
+            WidgetTab::Live => self.draw_tab_live(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Media => self.draw_tab_media(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Battery => self.draw_tab_battery(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Focus => self.draw_tab_focus(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Mixer => self.draw_tab_mixer(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Shelf => self.draw_tab_shelf(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Clipboard => self.draw_tab_clips(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Notes => self.draw_tab_notes(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Inbox => self.draw_tab_inbox(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Plugins => self.draw_tab_plugins(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Clock => self.draw_tab_clock(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Tandem => self.draw_tab_tandem(c, rt, pal, glow, x, y, w, h, a),
+            WidgetTab::Screen => self.draw_tab_screen(c, rt, pal, glow, x, y, w, h, a),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_tab_live(
         &mut self,
         c: &mut Canvas<'_>,
@@ -1138,12 +1360,12 @@ impl IslandUi {
         let big = pal.big_text.with_alpha(pal.big_text.a * a);
         let small = pal.small_text.with_alpha(pal.small_text.a * a);
         let accent = pal.accent.with_alpha(a);
-        let now = Local::now();
+        let now = ZonedDateTime::now();
 
         // Top hero row: Equal-width tabular HH:MM + baseline seconds + Date on left | Sparkline CPU/RAM gauges on right
         let (hhmm, mer) = format_hm(now.hour(), now.minute(), rt.settings.clock_12h);
         let ss = format!("{:02}", now.second());
-        let date_str = now.format("%A, %b %d").to_string();
+        let date_str = now.strftime("%A, %b %d").to_string();
         let hw = draw_tabular_time(c, &pal.display_font, &hhmm, x, y - 2.0, 128.0, 34.0, 28.0, FontWeight::Bold, big, accent, glow, self.min_flip, 1.0, TextAlign::Left);
         if let Some(m) = mer {
             c.draw_glow_text_font(&pal.ui_font, m, x + hw + 5.0, y + 1.0, 26.0, 14.0, 9.5, FontWeight::SemiBold, small, glow, TextAlign::Left);
@@ -1668,7 +1890,6 @@ impl IslandUi {
         a: f32,
     ) {
         let big = pal.big_text.with_alpha(pal.big_text.a * a);
-        let small = pal.small_text.with_alpha(pal.small_text.a * a);
         let has_items = !rt.shelf.items.is_empty();
         c.draw_glow_text_font(&pal.display_font, &format!("Shelf ({})", rt.shelf.items.len()), x, y, 160.0, 24.0, 15.0, FontWeight::Bold, big, glow, TextAlign::Left);
         if has_items {
@@ -1680,44 +1901,15 @@ impl IslandUi {
         }
         draw_divider(c, x, y + 32.0, w, pal, a);
 
-        if !has_items {
+        let items = &rt.shelf.items;
+        let keys = items.iter().map(|i| row_key(&i.path)).collect();
+        self.draw_rows(c, keys, |i| RowData::Shelf(items[i].clone()), x, y + 38.0, w, 4, 28.0, pal, a);
+        let a = a * self.rows.empty_alpha;
+        if a > 0.0 {
+            let small = pal.small_text.with_alpha(pal.small_text.a * a);
             draw_dropzone(c, x, y + 42.0, w, 92.0, pal, a);
             icons::draw(c, icons::UPLOAD, x + (w - 20.0) * 0.5, y + 62.0, 20.0, small.with_alpha(0.65 * a));
             c.draw_text_font(&pal.ui_font, "Drop Files", x, y + 90.0, w, 22.0, 12.5, FontWeight::Medium, small, TextAlign::Center);
-        } else {
-            self.list_max_scroll = rt.shelf.items.len().saturating_sub(4);
-            let skip = self.list_scroll.min(self.list_max_scroll);
-            let row_w = if self.list_max_scroll > 0 { w - 8.0 } else { w };
-            for (i, item) in rt.shelf.items.iter().skip(skip).take(4).enumerate() {
-                let ry = y + 38.0 + i as f32 * 28.0;
-                let hov = self.is_hovered(x, ry, row_w - 28.0, 24.0);
-                if hov {
-                    draw_row_hover(c, x, ry, row_w - 28.0, 24.0, pal, a);
-                }
-                icons::draw(
-                    c,
-                    if item.is_dir { icons::FOLDER } else { icons::FILE },
-                    x + 5.0,
-                    ry + 5.0,
-                    14.0,
-                    if item.is_dir { pal.gold.with_alpha(a) } else { pal.accent.with_alpha(a) },
-                );
-                c.draw_text_font(&pal.ui_font, &item.name, x + 24.0, ry, row_w - 110.0, 24.0, 12.0, FontWeight::Medium, big, TextAlign::Left);
-                let sz = if item.is_dir { "Folder".to_string() } else { hi_core::stores::format_bytes(item.size_bytes) };
-                c.draw_text_font(&pal.ui_font, &sz, x + row_w - 86.0, ry, 54.0, 24.0, 10.5, FontWeight::Normal, small, TextAlign::Right);
-                self.hits.push(HitTarget {
-                    x,
-                    y: ry,
-                    w: row_w - 28.0,
-                    h: 24.0,
-                    action: IslandAction::ShelfReveal(item.path.clone()),
-                    slider: None,
-                });
-                self.draw_close_x(c, x + row_w - 22.0, ry + 2.0, 20.0, pal, a, IslandAction::ShelfRemove(item.path.clone()));
-            }
-            if self.list_max_scroll > 0 {
-                self.draw_list_scrollbar(c, x + w - 4.0, y + 38.0, 108.0, 4, rt.shelf.items.len(), pal, a);
-            }
         }
     }
 
@@ -1735,48 +1927,22 @@ impl IslandUi {
         a: f32,
     ) {
         let big = pal.big_text.with_alpha(pal.big_text.a * a);
-        let small = pal.small_text.with_alpha(pal.small_text.a * a);
         let ordered = rt.clipboard.search("");
         c.draw_glow_text_font(&pal.display_font, "Clips", x, y, 120.0, 22.0, 15.0, FontWeight::Bold, big, glow, TextAlign::Left);
-        if ordered.is_empty() {
+        if ordered.iter().all(|i| i.pinned) {
             draw_glass_pill_btn(c, x + w - 60.0, y, 60.0, 24.0, "Clear", PillStyle::Glass, false, pal, 0.35 * a);
         } else {
             self.draw_pill_btn(c, x + w - 60.0, y, 60.0, 24.0, "Clear", false, pal, a, IslandAction::ClearClips);
         }
         draw_divider(c, x, y + 30.0, w, pal, a);
 
-        if ordered.is_empty() {
-            icons::draw(c, icons::COPY, x + (w - 20.0) * 0.5, y + 54.0, 20.0, small.with_alpha(0.55 * a));
-            c.draw_text_font(&pal.ui_font, "No Clips", x, y + 80.0, w, 22.0, 12.5, FontWeight::Medium, small, TextAlign::Center);
-            return;
-        }
-        self.list_max_scroll = ordered.len().saturating_sub(4);
-        let skip = self.list_scroll.min(self.list_max_scroll);
-        let row_w = if self.list_max_scroll > 0 { w - 8.0 } else { w };
-        for (i, item) in ordered.iter().skip(skip).take(4).enumerate() {
-            let ry = y + 36.0 + i as f32 * 30.0;
-            let hov = self.is_hovered(x + 24.0, ry, row_w - 50.0, 26.0);
-            if hov {
-                draw_row_hover(c, x + 24.0, ry, row_w - 50.0, 26.0, pal, a);
-            }
-            self.draw_pin_btn(c, x, ry + 3.0, 20.0, item.pinned, pal, a, IslandAction::PinClip(item.id.clone()));
-            let txt = item.text.lines().next().unwrap_or("");
-            c.draw_text_font(&pal.ui_font, txt, x + 28.0, ry, row_w - 58.0, 26.0, 11.5, FontWeight::Medium, if hov { big } else { small }, TextAlign::Left);
-            if let Some(orig_idx) = rt.clipboard.items.iter().position(|c_item| c_item.id == item.id) {
-                self.hits.push(HitTarget {
-                    x: x + 24.0,
-                    y: ry,
-                    w: row_w - 50.0,
-                    h: 26.0,
-                    action: IslandAction::CopyClip(orig_idx),
-                    slider: None,
-                });
-            }
-            self.draw_close_x(c, x + row_w - 22.0, ry + 3.0, 20.0, pal, a, IslandAction::RemoveClip(item.id.clone()));
-        }
-        if self.list_max_scroll > 0 {
-            self.draw_list_scrollbar(c, x + w - 4.0, y + 36.0, 116.0, 4, ordered.len(), pal, a);
-        }
+        let keys = ordered.iter().map(|i| row_key(&i.id)).collect();
+        let row = |i: usize| {
+            let item: &ClipItem = ordered[i];
+            RowData::Clip(item.clone(), rt.clipboard.items.iter().position(|c_item| c_item.id == item.id))
+        };
+        self.draw_rows(c, keys, row, x, y + 36.0, w, 4, 30.0, pal, a);
+        self.draw_empty(c, icons::COPY, "No Clips", x, y, w, pal, a);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1793,53 +1959,27 @@ impl IslandUi {
         a: f32,
     ) {
         let big = pal.big_text.with_alpha(pal.big_text.a * a);
-        let small = pal.small_text.with_alpha(pal.small_text.a * a);
         c.draw_glow_text_font(&pal.display_font, "Notes", x, y, 120.0, 22.0, 15.0, FontWeight::Bold, big, glow, TextAlign::Left);
-        self.draw_pill_btn(c, x + w - 122.0, y, 56.0, 24.0, "New", self.note_editing, pal, a, IslandAction::NoteStartEdit);
+        self.draw_pill_btn(c, x + w - 122.0, y, 56.0, 24.0, "New", self.is_noting(), pal, a, IslandAction::NoteStartEdit);
         self.draw_pill_btn(c, x + w - 60.0, y, 60.0, 24.0, "Paste", false, pal, a, IslandAction::NotePaste);
         draw_divider(c, x, y + 30.0, w, pal, a);
 
         let mut list_y = y + 36.0;
         let mut max_rows = 4;
-        if self.note_editing {
+        if self.is_noting() {
             draw_input_field(c, x, list_y, w, 28.0, pal, a);
             let caret = if (self.clock_phase * 1.8).sin() >= 0.0 { "|" } else { "" };
-            let txt = format!("{}{}", self.note_draft, caret);
+            let txt = format!("{}{}", self.draft, caret);
             c.draw_text_font(&pal.ui_font, &txt, x + 10.0, list_y, w - 20.0, 28.0, 12.0, FontWeight::Medium, big, TextAlign::Left);
             list_y += 34.0;
             max_rows = 3;
         }
 
         let ordered = rt.notes.ordered();
-        if ordered.is_empty() && !self.note_editing {
-            icons::draw(c, icons::MESSAGE_SQUARE, x + (w - 20.0) * 0.5, y + 54.0, 20.0, small.with_alpha(0.55 * a));
-            c.draw_text_font(&pal.ui_font, "No Notes", x, y + 80.0, w, 22.0, 12.5, FontWeight::Medium, small, TextAlign::Center);
-            return;
-        }
-        self.list_max_scroll = ordered.len().saturating_sub(max_rows);
-        let skip = self.list_scroll.min(self.list_max_scroll);
-        let row_w = if self.list_max_scroll > 0 { w - 8.0 } else { w };
-        for (i, n) in ordered.iter().skip(skip).take(max_rows).enumerate() {
-            let ry = list_y + i as f32 * 28.0;
-            let hov = self.is_hovered(x + 24.0, ry, row_w - 50.0, 24.0);
-            if hov {
-                draw_row_hover(c, x + 24.0, ry, row_w - 50.0, 24.0, pal, a);
-            }
-            self.draw_pin_btn(c, x, ry + 2.0, 20.0, n.pinned, pal, a, IslandAction::NotePin(n.id.clone()));
-            let line = n.body.lines().next().unwrap_or("");
-            c.draw_text_font(&pal.ui_font, line, x + 28.0, ry, row_w - 58.0, 24.0, 12.0, FontWeight::Medium, big, TextAlign::Left);
-            self.hits.push(HitTarget {
-                x: x + 24.0,
-                y: ry,
-                w: row_w - 50.0,
-                h: 24.0,
-                action: IslandAction::NoteCopy(n.body.clone()),
-                slider: None,
-            });
-            self.draw_close_x(c, x + row_w - 22.0, ry + 2.0, 20.0, pal, a, IslandAction::NoteDelete(n.id.clone()));
-        }
-        if self.list_max_scroll > 0 {
-            self.draw_list_scrollbar(c, x + w - 4.0, list_y, max_rows as f32 * 28.0 - 4.0, max_rows, ordered.len(), pal, a);
+        let keys = ordered.iter().map(|n| row_key(&n.id)).collect();
+        self.draw_rows(c, keys, |i| RowData::Note(ordered[i].clone()), x, list_y, w, max_rows, 28.0, pal, a);
+        if !self.is_noting() {
+            self.draw_empty(c, icons::MESSAGE_SQUARE, "No Notes", x, y, w, pal, a);
         }
     }
 
@@ -1857,7 +1997,6 @@ impl IslandUi {
         a: f32,
     ) {
         let big = pal.big_text.with_alpha(pal.big_text.a * a);
-        let small = pal.small_text.with_alpha(pal.small_text.a * a);
         let unread = rt.inbox.unread_count();
         let hdr = if unread > 0 { format!("Inbox ({unread})") } else { "Inbox".to_string() };
         c.draw_glow_text_font(&pal.display_font, &hdr, x, y, 140.0, 22.0, 15.0, FontWeight::Bold, big, glow, TextAlign::Left);
@@ -1873,47 +2012,10 @@ impl IslandUi {
         }
         draw_divider(c, x, y + 30.0, w, pal, a);
 
-        if rt.inbox.items.is_empty() {
-            icons::draw(c, icons::BELL, x + (w - 20.0) * 0.5, y + 54.0, 20.0, small.with_alpha(0.55 * a));
-            c.draw_text_font(&pal.ui_font, "All Clear", x, y + 80.0, w, 22.0, 12.5, FontWeight::Medium, small, TextAlign::Center);
-            return;
-        }
-        self.list_max_scroll = rt.inbox.items.len().saturating_sub(4);
-        let skip = self.list_scroll.min(self.list_max_scroll);
-        let row_w = if self.list_max_scroll > 0 { w - 8.0 } else { w };
-        for (i, n) in rt.inbox.items.iter().skip(skip).take(4).enumerate() {
-            let ry = y + 36.0 + i as f32 * 31.0;
-            let row_hov = self.is_hovered(x, ry, row_w - 26.0, 28.0);
-            if row_hov {
-                draw_row_hover(c, x, ry, row_w - 26.0, 28.0, pal, a);
-            }
-            if !n.read {
-                draw_status_led(c, x + 6.0, ry + 8.0, 2.8, pal.accent.with_alpha(a));
-            }
-            let title_clean = n.title.replace(['\r', '\n'], " ");
-            let body_clean = n.body.replace(['\r', '\n'], " ");
-            let age = fmt_rel_age(n.received_at);
-            let meta = if n.app_name.is_empty() {
-                age
-            } else {
-                format!("{} · {age}", n.app_name)
-            };
-            c.draw_text_font(&pal.ui_font, &title_clean, x + 14.0, ry, row_w * 0.52, 16.0, 12.0, FontWeight::SemiBold, big, TextAlign::Left);
-            c.draw_text_font(&pal.ui_font, &meta, x + row_w * 0.55, ry, row_w - row_w * 0.55 - 26.0, 16.0, 10.2, FontWeight::Medium, small, TextAlign::Right);
-            c.draw_text_font(&pal.ui_font, &body_clean, x + 14.0, ry + 14.0, row_w - 40.0, 14.0, 10.5, FontWeight::Normal, small, TextAlign::Left);
-            self.hits.push(HitTarget {
-                x,
-                y: ry,
-                w: row_w - 26.0,
-                h: 28.0,
-                action: IslandAction::InboxMarkRead(n.id),
-                slider: None,
-            });
-            self.draw_close_x(c, x + row_w - 22.0, ry + 4.0, 20.0, pal, a, IslandAction::InboxDismiss(n.id));
-        }
-        if self.list_max_scroll > 0 {
-            self.draw_list_scrollbar(c, x + w - 4.0, y + 36.0, 120.0, 4, rt.inbox.items.len(), pal, a);
-        }
+        let items = &rt.inbox.items;
+        let keys = items.iter().map(|n| n.id).collect();
+        self.draw_rows(c, keys, |i| RowData::Inbox(items[i].clone()), x, y + 36.0, w, 4, 31.0, pal, a);
+        self.draw_empty(c, icons::BELL, "All Clear", x, y, w, pal, a);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1947,7 +2049,7 @@ impl IslandUi {
         let skip = self.list_scroll.min(self.list_max_scroll);
         let row_w = if self.list_max_scroll > 0 { w - 8.0 } else { w };
         enum AddonRow<'r> {
-            Act(&'r hi_core::agents::LiveActivity),
+            Act(&'r hi_core::activity::LiveActivity),
             Plug(&'r hi_core::settings::PluginEntry),
         }
         let mut combined: Vec<AddonRow<'_>> = Vec::with_capacity(total_rows);
@@ -2007,7 +2109,7 @@ impl IslandUi {
         let big = pal.big_text.with_alpha(pal.big_text.a * a);
         let small = pal.small_text.with_alpha(pal.small_text.a * a);
         let accent = pal.accent.with_alpha(a);
-        let now = Local::now();
+        let now = ZonedDateTime::now();
 
         draw_watch_dial(c, x + 30.0, y + 34.0, 26.0, now.hour(), now.minute(), self.time_secs, big, accent, pal.is_dark);
         let (hhmm, mer) = format_hm(now.hour(), now.minute(), rt.settings.clock_12h);
@@ -2034,7 +2136,7 @@ impl IslandUi {
         }
         c.draw_text_font(
             &pal.ui_font,
-            &now.format("%A, %B %d").to_string(),
+            &now.strftime("%A, %B %d").to_string(),
             x + 72.0,
             y + 44.0,
             w - 76.0,
@@ -2050,10 +2152,10 @@ impl IslandUi {
         let zones = &rt.settings.world_clocks;
         let n = zones.len().clamp(1, 4);
         let cw = w / n as f32;
-        let utc_now = Utc::now();
+        let utc_now = Timestamp::now();
         for (i, z) in zones.iter().take(4).enumerate() {
             let zx = x + i as f32 * cw;
-            let shifted = utc_now + chrono::Duration::minutes(z.offset_minutes as i64);
+            let shifted = z.time_at(utc_now);
             let day = (6..19).contains(&shifted.hour());
             let label_w = c.measure_text_width(&pal.ui_font, &z.label, 10.5, FontWeight::Medium);
             let dot_x = zx + (cw - label_w) * 0.5 - 7.0;
@@ -2121,7 +2223,7 @@ impl IslandUi {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_pill_btn(
+    pub fn draw_pill_btn(
         &mut self,
         c: &mut Canvas<'_>,
         x: f32,
@@ -2194,7 +2296,12 @@ impl IslandUi {
     ) {
         let h = 16.0;
         let hov = self.is_hovered(x, y - 2.0, w, h + 4.0);
-        draw_glass_slider(c, x, y, w, val, peak, hov, pal, a);
+        let style = self.volume.style;
+        match kind {
+            SliderKind::MasterVol => volume::draw(c, style, &self.volume, x, y + 8.0, w, val, None, hov, pal, a),
+            SliderKind::AppVol(_) => volume::draw(c, style, &self.volume, x, y + 8.0, w, val, Some(peak), hov, pal, a),
+            SliderKind::MediaSeek => draw_glass_slider(c, x, y, w, val, peak, hov, pal, a),
+        }
         self.hits.push(HitTarget {
             x,
             y: y - 2.0,
@@ -2205,8 +2312,180 @@ impl IslandUi {
         });
     }
 
+    /// Draws a removable list, keeping rows on screen while they leave.
     #[allow(clippy::too_many_arguments)]
-    fn draw_list_scrollbar(
+    fn draw_rows(
+        &mut self,
+        c: &mut Canvas<'_>,
+        keys: Vec<u64>,
+        data: impl Fn(usize) -> RowData,
+        x: f32,
+        y: f32,
+        w: f32,
+        visible: usize,
+        pitch: f32,
+        pal: &Palette,
+        a: f32,
+    ) {
+        let track_h = visible as f32 * pitch - 4.0;
+        self.list_max_scroll = keys.len().saturating_sub(visible);
+        let scroll = self.list_scroll.min(self.list_max_scroll);
+        let mut list = std::mem::take(&mut self.rows);
+        list.update(keys, scroll, visible, pitch, track_h, std::mem::take(&mut self.rows_dt), data);
+
+        let moving = list.is_active();
+        if moving {
+            c.push_clip_rect(x - 2.0, y - 2.0, w + 2.0, visible as f32 * pitch + 2.0);
+        }
+        let cursor = self.cursor_css;
+        for row in &list.rows {
+            // Hover and clicks use the resting position, not the one it is moving through
+            let ahead = row.target_y - row.y;
+            let first_hit = self.hits.len();
+            self.cursor_css = if row.leaving { (-100.0, -100.0) } else { (cursor.0, cursor.1 - ahead) };
+            let (dx, fade) = match self.swipe {
+                Some((key, dx)) if key == row.key() => (dx, (1.0 - dx.abs() / 200.0).clamp(0.25, 1.0)),
+                _ => (0.0, 1.0),
+            };
+            self.draw_row(c, row, x + row.x + dx, y + row.y, w - list.inset, pal, a * row.alpha() * fade);
+            if !row.leaving
+                && let Some(remove) = removal(&row.data)
+            {
+                self.row_spans.push((row.key(), y + row.target_y, y + row.target_y + pitch, remove));
+            }
+            if row.leaving {
+                self.hits.truncate(first_hit);
+            }
+            for hit in &mut self.hits[first_hit..] {
+                hit.y += ahead;
+            }
+        }
+        self.cursor_css = cursor;
+        if moving {
+            c.pop_clip_rect();
+        }
+        if list.inset > 0.0 {
+            let (offset, len) = list.thumb;
+            draw_scrollbar_thumb(c, x + w - 4.0, y + offset, 3.0, len, pal, 0.85 * a * list.inset / 8.0);
+        }
+        self.rows = list;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row(&mut self, c: &mut Canvas<'_>, row: &Row<RowData>, x: f32, ry: f32, row_w: f32, pal: &Palette, a: f32) {
+        let big = pal.big_text.with_alpha(pal.big_text.a * a);
+        let small = pal.small_text.with_alpha(pal.small_text.a * a);
+        match &row.data {
+            RowData::Shelf(item) => {
+                let hov = self.is_hovered(x, ry, row_w - 28.0, 24.0);
+                if hov {
+                    draw_row_hover(c, x, ry, row_w - 28.0, 24.0, pal, a);
+                }
+                icons::draw(
+                    c,
+                    if item.is_dir { icons::FOLDER } else { icons::FILE },
+                    x + 5.0,
+                    ry + 5.0,
+                    14.0,
+                    if item.is_dir { pal.gold.with_alpha(a) } else { pal.accent.with_alpha(a) },
+                );
+                c.draw_text_font(&pal.ui_font, &item.name, x + 24.0, ry, row_w - 110.0, 24.0, 12.0, FontWeight::Medium, big, TextAlign::Left);
+                let sz = if item.is_dir { "Folder".to_string() } else { hi_core::stores::format_bytes(item.size_bytes) };
+                c.draw_text_font(&pal.ui_font, &sz, x + row_w - 86.0, ry, 54.0, 24.0, 10.5, FontWeight::Normal, small, TextAlign::Right);
+                self.hits.push(HitTarget {
+                    x,
+                    y: ry,
+                    w: row_w - 28.0,
+                    h: 24.0,
+                    action: IslandAction::ShelfReveal(item.path.clone()),
+                    slider: None,
+                });
+                self.draw_close_x(c, x + row_w - 22.0, ry + 2.0, 20.0, pal, a, IslandAction::ShelfRemove(item.path.clone()));
+            }
+            RowData::Clip(item, orig_idx) => {
+                let hov = self.is_hovered(x + 24.0, ry, row_w - 50.0, 26.0);
+                if hov {
+                    draw_row_hover(c, x + 24.0, ry, row_w - 50.0, 26.0, pal, a);
+                }
+                self.draw_pin_btn(c, x, ry + 3.0, 20.0, item.pinned, pal, a, IslandAction::PinClip(item.id.clone()));
+                let txt = item.text.lines().next().unwrap_or("");
+                c.draw_text_font(&pal.ui_font, txt, x + 28.0, ry, row_w - 58.0, 26.0, 11.5, FontWeight::Medium, if hov { big } else { small }, TextAlign::Left);
+                if let Some(orig_idx) = *orig_idx {
+                    self.hits.push(HitTarget {
+                        x: x + 24.0,
+                        y: ry,
+                        w: row_w - 50.0,
+                        h: 26.0,
+                        action: IslandAction::CopyClip(orig_idx),
+                        slider: None,
+                    });
+                }
+                self.draw_close_x(c, x + row_w - 22.0, ry + 3.0, 20.0, pal, a, IslandAction::RemoveClip(item.id.clone()));
+            }
+            RowData::Note(n) => {
+                let hov = self.is_hovered(x + 24.0, ry, row_w - 50.0, 24.0);
+                if hov {
+                    draw_row_hover(c, x + 24.0, ry, row_w - 50.0, 24.0, pal, a);
+                }
+                self.draw_pin_btn(c, x, ry + 2.0, 20.0, n.pinned, pal, a, IslandAction::NotePin(n.id.clone()));
+                let line = n.body.lines().next().unwrap_or("");
+                c.draw_text_font(&pal.ui_font, line, x + 28.0, ry, row_w - 58.0, 24.0, 12.0, FontWeight::Medium, big, TextAlign::Left);
+                self.hits.push(HitTarget {
+                    x: x + 24.0,
+                    y: ry,
+                    w: row_w - 50.0,
+                    h: 24.0,
+                    action: IslandAction::NoteCopy(n.body.clone()),
+                    slider: None,
+                });
+                self.draw_close_x(c, x + row_w - 22.0, ry + 2.0, 20.0, pal, a, IslandAction::NoteDelete(n.id.clone()));
+            }
+            RowData::Inbox(n) => {
+                let row_hov = self.is_hovered(x, ry, row_w - 26.0, 28.0);
+                if row_hov {
+                    draw_row_hover(c, x, ry, row_w - 26.0, 28.0, pal, a);
+                }
+                if !n.read {
+                    draw_status_led(c, x + 6.0, ry + 8.0, 2.8, pal.accent.with_alpha(a));
+                }
+                let title_clean = n.title.replace(['\r', '\n'], " ");
+                let body_clean = n.body.replace(['\r', '\n'], " ");
+                let age = fmt_rel_age(n.received_at);
+                let meta = if n.app_name.is_empty() {
+                    age
+                } else {
+                    format!("{} · {age}", n.app_name)
+                };
+                c.draw_text_font(&pal.ui_font, &title_clean, x + 14.0, ry, row_w * 0.52, 16.0, 12.0, FontWeight::SemiBold, big, TextAlign::Left);
+                c.draw_text_font(&pal.ui_font, &meta, x + row_w * 0.55, ry, row_w - row_w * 0.55 - 26.0, 16.0, 10.2, FontWeight::Medium, small, TextAlign::Right);
+                c.draw_text_font(&pal.ui_font, &body_clean, x + 14.0, ry + 14.0, row_w - 40.0, 14.0, 10.5, FontWeight::Normal, small, TextAlign::Left);
+                self.hits.push(HitTarget {
+                    x,
+                    y: ry,
+                    w: row_w - 26.0,
+                    h: 28.0,
+                    action: IslandAction::InboxOpen(n.id),
+                    slider: None,
+                });
+                self.draw_close_x(c, x + row_w - 22.0, ry + 4.0, 20.0, pal, a, IslandAction::InboxDismiss(n.id));
+            }
+        }
+    }
+
+    /// Placeholder of an empty list, faded in once the last row is gone.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_empty(&self, c: &mut Canvas<'_>, icon: icons::IconDef, label: &str, x: f32, y: f32, w: f32, pal: &Palette, a: f32) {
+        let a = a * self.rows.empty_alpha;
+        if a <= 0.0 {
+            return;
+        }
+        let small = pal.small_text.with_alpha(pal.small_text.a * a);
+        icons::draw(c, icon, x + (w - 20.0) * 0.5, y + 54.0, 20.0, small.with_alpha(0.55 * a));
+        c.draw_text_font(&pal.ui_font, label, x, y + 80.0, w, 22.0, 12.5, FontWeight::Medium, small, TextAlign::Center);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_list_scrollbar(
         &self,
         c: &mut Canvas<'_>,
         x: f32,
@@ -2249,7 +2528,7 @@ impl IslandUi {
         self.hits.push(HitTarget { x, y, w: s, h: s, action: act, slider: None });
     }
 
-    fn is_hovered(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+    pub fn is_hovered(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
         let (cx, cy) = self.cursor_css;
         cx >= x && cx <= x + w && cy >= y && cy <= y + h
     }
@@ -2307,8 +2586,8 @@ fn fmt_secs(secs: u32) -> String {
     format!("{m:02}:{s:02}")
 }
 
-fn fmt_rel_age(ts: chrono::DateTime<Utc>) -> String {
-    let secs = (Utc::now() - ts).num_seconds().max(0);
+fn fmt_rel_age(ts: Timestamp) -> String {
+    let secs = Timestamp::now().duration_since(ts).as_secs().max(0);
     if secs < 60 {
         "now".to_string()
     } else if secs < 3600 {
@@ -2323,14 +2602,12 @@ fn fmt_rel_age(ts: chrono::DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use hi_core::agents::ActivityHub;
 
     #[test]
     fn tab_scroll_reaches_all_visible_tabs() {
         let tmp = std::env::temp_dir().join(format!("hi-ui-tabs-{}", std::process::id()));
-        let rt = IslandRuntime::new(tmp.clone(), Arc::new(ActivityHub::new()));
-        let mut ui = IslandUi::new();
+        let rt = IslandRuntime::new(tmp.clone());
+        let mut ui = IslandUi::new(Place::new(&rt.settings, Vec::new()));
         let tabs = rt.enabled_tabs();
         assert!(tabs.len() >= 10);
         assert_eq!(ui.tab_scroll_idx, 0);
@@ -2346,13 +2623,13 @@ mod tests {
     #[test]
     fn expanded_width_is_consistent_across_tabs() {
         let tmp = std::env::temp_dir().join(format!("hi-ui-size-{}", std::process::id()));
-        let mut rt = IslandRuntime::new(tmp.clone(), Arc::new(ActivityHub::new()));
-        let ui = IslandUi::new();
+        let mut rt = IslandRuntime::new(tmp.clone());
+        let ui = IslandUi::new(Place::new(&rt.settings, Vec::new()));
         for &tab in WidgetTab::ALL {
             rt.active_tab = tab;
             let (w, h) = ui.expanded_size(&rt);
             assert_eq!(w, EXPANDED_W);
-            assert!((164.0..=274.0).contains(&h));
+            assert!((164.0..=330.0).contains(&h));
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }

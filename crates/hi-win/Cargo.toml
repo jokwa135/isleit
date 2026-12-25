@@ -7,13 +7,12 @@ publish.workspace = true
 
 [dependencies]
 hi-core.workspace = true
-anyhow.workspace = true
-log.workspace = true
-parking_lot.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 dirs.workspace = true
 windows.workspace = true
 windows-core.workspace = true
+webview2-com.workspace = true
+image.workspace = true

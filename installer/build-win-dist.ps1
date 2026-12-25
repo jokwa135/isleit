@@ -1,9 +1,13 @@
 param(
-    [string]$Version = '0.2.3'
+    # Defaults to the workspace version in Cargo.toml
+    [string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if (-not $Version) {
+    $Version = (Select-String -Path (Join-Path $Root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+}
 $Exe = Join-Path $Root 'target\release\isleit.exe'
 if (-not (Test-Path $Exe)) {
     throw "Build release first: cargo build --release -p isleit"

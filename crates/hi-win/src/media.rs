@@ -11,8 +11,6 @@ pub struct MediaSnapshot {
     pub playing: bool,
     pub title: String,
     pub artist: String,
-    pub album: String,
-    pub source_app: String,
     pub position_secs: f64,
     pub duration_secs: f64,
 }
@@ -44,10 +42,6 @@ pub fn poll_media() -> MediaSnapshot {
 
     let mut snap = MediaSnapshot {
         active: true,
-        source_app: session
-            .SourceAppUserModelId()
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_default(),
         ..Default::default()
     };
 
@@ -62,10 +56,6 @@ pub fn poll_media() -> MediaSnapshot {
     {
         snap.title = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
         snap.artist = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
-        snap.album = props
-            .AlbumTitle()
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_default();
     }
 
     if let Ok(tl) = session.GetTimelineProperties() {

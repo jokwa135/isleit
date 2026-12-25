@@ -1,17 +1,17 @@
 //! Windows Notification capture:
-//! 1. WinRT `UserNotificationListener` (when running with MSIX package identity)
+//! 1. WinRT `UserNotificationListener` (when Windows grants access)
 //! 2. Shared read-only scanner for `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`
 //!    (+ `-wal`), enabling live OS toast capture on standalone unpackaged `.exe` installs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
-use chrono::{TimeZone, Utc};
 use hi_core::stores::NotificationItem;
+use jiff::{SignedDuration, Timestamp};
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
@@ -25,31 +25,81 @@ pub fn poll_notifications() -> Vec<NotificationItem> {
             windows::Win32::System::Com::COINIT_MULTITHREADED,
         );
     }
-    let winrt = poll_winrt_notifications();
-    if !winrt.is_empty() {
-        return winrt;
-    }
-    poll_wpn_database()
+    let mut items = poll_winrt_notifications().unwrap_or_else(poll_wpn_database);
+    add_senders(&mut items);
+    items
 }
 
-fn poll_winrt_notifications() -> Vec<NotificationItem> {
-    let Ok(listener) = UserNotificationListener::Current() else {
-        return Vec::new();
-    };
-    let Ok(access_op) = listener.RequestAccessAsync() else {
-        return Vec::new();
-    };
-    let Ok(status) = access_op.join() else {
-        return Vec::new();
-    };
-    if status != UserNotificationListenerAccessStatus::Allowed {
-        return Vec::new();
+/// App id, app name, link and arguments of a notification.
+#[derive(Clone, Default)]
+struct Sender {
+    app_id: String,
+    app_name: Option<String>,
+    link: String,
+    args: String,
+}
+
+/// Fills in who sent each notification and where a click on it leads, from what Windows stored with it.
+fn add_senders(items: &mut [NotificationItem]) {
+    static KNOWN: Mutex<Option<HashMap<u64, Sender>>> = Mutex::new(None);
+    let mut guard = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+    let known = guard.get_or_insert_default();
+    let key = |n: &NotificationItem| hash_id(&n.title, &n.body);
+    if items.iter().any(|n| !known.contains_key(&key(n)))
+        && let Some(base) = dirs::data_local_dir()
+    {
+        let mut names: HashMap<String, Option<String>> = HashMap::new();
+        let _ = crate::apps::each_notification(&base.join(r"Microsoft\Windows\Notifications\wpndatabase.db"), |app, payload| {
+            for n in extract_toasts(payload, &mut HashSet::new()) {
+                let app_name = names.entry(app.to_string()).or_insert_with(|| crate::apps::name(app)).clone();
+                known.insert(n.id, Sender { app_id: app.to_string(), app_name, link: n.link, args: n.args });
+            }
+        });
     }
-    let Ok(list_op) = listener.GetNotificationsAsync(NotificationKinds::Toast) else {
-        return Vec::new();
+    for n in items {
+        // One that Windows no longer holds is not looked up again
+        let s = known.entry(key(n)).or_default();
+        if !s.app_id.is_empty() {
+            (n.app_id, n.link, n.args) = (s.app_id.clone(), s.link.clone(), s.args.clone());
+            n.app_name = s.app_name.clone().unwrap_or_else(|| n.app_name.clone());
+        }
+    }
+}
+
+/// Where a click on this toast leads: an address, or arguments for the app.
+fn click_target(toast: &str) -> (String, String) {
+    let mut quote = None;
+    let end = toast.find(|c: char| {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => return c == '>',
+            _ => {}
+        }
+        false
+    });
+    let tag = &toast[..end.unwrap_or(0)];
+    let attr = |name: &str| {
+        let (_, rest) = tag.split_once(&format!(" {name}="))?;
+        let quote = rest.chars().next()?;
+        rest[1..].split_once(quote).map(|(v, _)| unescape_xml(v))
     };
-    let Ok(list) = list_op.join() else {
-        return Vec::new();
+    let launch = attr("launch").unwrap_or_default();
+    if attr("activationType").is_some_and(|t| t == "protocol") { (launch, String::new()) } else { (String::new(), launch) }
+}
+
+/// Returns `None` when Windows does not grant this process listener access.
+fn poll_winrt_notifications() -> Option<Vec<NotificationItem>> {
+    let listener = UserNotificationListener::Current().ok()?;
+    let status = listener.RequestAccessAsync().ok()?.join().ok()?;
+    if status != UserNotificationListenerAccessStatus::Allowed {
+        return None;
+    }
+    let Ok(list) = listener
+        .GetNotificationsAsync(NotificationKinds::Toast)
+        .and_then(|op| op.join())
+    else {
+        return Some(Vec::new());
     };
     let count = list.Size().unwrap_or(0);
     let mut out = Vec::with_capacity(count as usize);
@@ -93,14 +143,17 @@ fn poll_winrt_notifications() -> Vec<NotificationItem> {
             .ok()
             .and_then(|dt| {
                 let unix_ticks = dt.UniversalTime - 116_444_736_000_000_000;
-                Utc.timestamp_opt(unix_ticks / 10_000_000, 0).single()
+                Timestamp::from_second(unix_ticks / 10_000_000).ok()
             })
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(Timestamp::now);
 
         if !title.is_empty() || !body.is_empty() {
             out.push(NotificationItem {
                 id,
                 app_name,
+                app_id: n.AppInfo().and_then(|a| a.AppUserModelId()).map(|s| s.to_string_lossy()).unwrap_or_default(),
+                link: String::new(),
+                args: String::new(),
                 title,
                 body,
                 received_at,
@@ -108,7 +161,7 @@ fn poll_winrt_notifications() -> Vec<NotificationItem> {
             });
         }
     }
-    out
+    Some(out)
 }
 
 fn read_shared(path: &std::path::Path) -> Option<Vec<u8>> {
@@ -120,11 +173,11 @@ fn read_shared(path: &std::path::Path) -> Option<Vec<u8>> {
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
         .trim()
         .to_string()
 }
@@ -138,7 +191,9 @@ fn hash_id(a: &str, b: &str) -> u64 {
     h
 }
 
-fn extract_toasts(bytes: &[u8], seen: &mut HashSet<u64>, out: &mut Vec<NotificationItem>) {
+/// Returns the toasts in `bytes` whose id was not in `seen`, in file order.
+fn extract_toasts(bytes: &[u8], seen: &mut HashSet<u64>) -> Vec<NotificationItem> {
+    let mut out = Vec::new();
     let text = String::from_utf8_lossy(bytes);
     let mut pos = 0usize;
     while let Some(rel) = text[pos..].find("<toast") {
@@ -177,20 +232,46 @@ fn extract_toasts(bytes: &[u8], seen: &mut HashSet<u64>, out: &mut Vec<Notificat
         let body = texts.get(1).cloned().unwrap_or_default();
         let id = hash_id(&title, &body);
         if seen.insert(id) {
+            let (link, args) = click_target(block);
             out.push(NotificationItem {
                 id,
                 app_name: "System".into(),
+                app_id: String::new(),
+                link,
+                args,
                 title,
                 body,
-                received_at: Utc::now(),
+                received_at: Timestamp::now(),
                 read: false,
             });
         }
     }
+    out
+}
+
+/// Toasts not returned by an earlier scan, newest first, at most `MAX_TOASTS`.
+fn unseen_toasts(wal: &[u8], db: &[u8], seen: &mut HashSet<u64>) -> Vec<NotificationItem> {
+    // SQLite appends to the WAL, so its last toast is the newest; the main file is older
+    let mut out = extract_toasts(wal, seen);
+    out.reverse();
+    out.extend(extract_toasts(db, seen));
+    out.truncate(MAX_TOASTS);
+    let now = Timestamp::now();
+    for (age, item) in out.iter_mut().enumerate() {
+        item.received_at = now - SignedDuration::from_millis(age as i64);
+    }
+    out
 }
 
 type WpnSig = (u64, u64, u64, u64, u64);
-static LAST_WPN_SIG: Mutex<Option<WpnSig>> = Mutex::new(None);
+
+struct WpnScan {
+    sig: WpnSig,
+    seen: HashSet<u64>,
+}
+
+static WPN_SCAN: Mutex<Option<WpnScan>> = Mutex::new(None);
+const MAX_TOASTS: usize = 25;
 
 fn file_sig(path: &std::path::Path) -> (u64, u64) {
     let Ok(m) = std::fs::metadata(path) else {
@@ -238,27 +319,51 @@ fn poll_wpn_database() -> Vec<NotificationItem> {
     let (dl, dt) = file_sig(&db_path);
     let wal_hash = wal_fingerprint(&wal_path);
     let sig = (wl, wt, dl, dt, wal_hash);
-    {
-        let mut guard = LAST_WPN_SIG.lock().unwrap_or_else(|p| p.into_inner());
-        if *guard == Some(sig) {
-            return Vec::new();
-        }
-        *guard = Some(sig);
+
+    let mut guard = WPN_SCAN.lock().unwrap_or_else(|p| p.into_inner());
+    let scan = guard.get_or_insert_with(|| WpnScan { sig: WpnSig::default(), seen: HashSet::new() });
+    if scan.sig == sig {
+        return Vec::new();
+    }
+    scan.sig = sig;
+    unseen_toasts(
+        &read_shared(&wal_path).unwrap_or_default(),
+        &read_shared(&db_path).unwrap_or_default(),
+        &mut scan.seen,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toast(title: &str) -> String {
+        format!("junk<toast><visual><text>{title}</text><text>body</text></visual></toast>")
     }
 
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    #[test]
+    fn a_toast_says_where_its_click_leads() {
+        let of = |tag: &str| click_target(&format!("<toast {tag}><visual/></toast>"));
+        assert_eq!(of(r#"launch="app://a?x=1&amp;y=>2" activationType="protocol""#), ("app://a?x=1&y=>2".into(), String::new()));
+        assert_eq!(of("launch='action=view'"), (String::new(), "action=view".into()));
+        assert_eq!(of(r#"scenario="reminder""#), Default::default());
+        assert_eq!(click_target("<toast><actions><action launch=\"no\"/></actions>"), Default::default());
+    }
 
-    // Check WAL first (newest uncheckpointed notifications), then main DB
-    for path in [&wal_path, &db_path] {
-        if let Some(bytes) = read_shared(path) {
-            extract_toasts(&bytes, &mut seen, &mut out);
-        }
+    #[test]
+    fn newest_toasts_survive_a_full_database_and_are_returned_once() {
+        let db: String = (0..40).map(|i| toast(&format!("old {i}"))).collect();
+        let wal = toast("new 1") + &toast("new 2");
+        let mut seen = HashSet::new();
+
+        let first = unseen_toasts(wal.as_bytes(), db.as_bytes(), &mut seen);
+        assert_eq!(first.len(), MAX_TOASTS);
+        assert_eq!((first[0].title.as_str(), first[1].title.as_str()), ("new 2", "new 1"));
+        assert!(first[0].received_at > first[1].received_at);
+
+        let wal = wal + &toast("new 3");
+        let second = unseen_toasts(wal.as_bytes(), db.as_bytes(), &mut seen);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].title, "new 3");
     }
-    if out.len() > 25 {
-        let start = out.len() - 25;
-        out.drain(..start);
-    }
-    out.reverse();
-    out
 }

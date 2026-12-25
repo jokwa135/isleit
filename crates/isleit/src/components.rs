@@ -1,7 +1,7 @@
 //! Reusable Liquid Glass + FigCraft Lucide Pro UI Components for ISLEit.
 //!
 //! Includes:
-//! - `icons`: 31 precision Lucide Pro 24x24 vector icons exported from FigCraft.
+//! - `icons`: precision Lucide Pro 24x24 vector icons exported from FigCraft.
 //! - `draw_tabular_time`: Equal-width tabular digit cells + mathematically centered hardware colons.
 //! - `LiquidTabDock`: iOS 26 Liquid Glass recessed capsule with stacked icon+label tabs,
 //!   gliding lens pill, < / > chevrons, and detached circular Liquid Glass Settings button.
@@ -14,79 +14,9 @@ use crate::state::WidgetTab;
 use crate::theme::Palette;
 
 /// FigCraft 2x assets retained for shape previews, dashed dropzone, dividers, and shell frame.
-#[allow(dead_code)]
 pub mod kit {
-    pub const DOCK_CAPSULE_DARK: &[u8] = include_bytes!("../assets/components/dock_capsule_dark.png");
-    pub const DOCK_CAPSULE_LIGHT: &[u8] = include_bytes!("../assets/components/dock_capsule_light.png");
-    pub const DOCK_LENS_DARK: &[u8] = include_bytes!("../assets/components/dock_lens_dark.png");
-    pub const DOCK_LENS_LIGHT: &[u8] = include_bytes!("../assets/components/dock_lens_light.png");
-    pub const DOCK_TAB_HOVER_DARK: &[u8] = include_bytes!("../assets/components/dock_tab_hover_dark.png");
-    pub const DOCK_TAB_HOVER_LIGHT: &[u8] = include_bytes!("../assets/components/dock_tab_hover_light.png");
-    pub const SIDEBAR_PILL_DARK: &[u8] = include_bytes!("../assets/components/sidebar_pill_dark.png");
-    pub const SIDEBAR_PILL_LIGHT: &[u8] = include_bytes!("../assets/components/sidebar_pill_light.png");
-    pub const CARD_DARK: &[u8] = include_bytes!("../assets/components/card_dark.png");
-    pub const CARD_LIGHT: &[u8] = include_bytes!("../assets/components/card_light.png");
-    pub const CARD_SELECTED_DARK: &[u8] = include_bytes!("../assets/components/card_selected_dark.png");
-    pub const CARD_SELECTED_LIGHT: &[u8] = include_bytes!("../assets/components/card_selected_light.png");
     pub const DROPZONE_DARK: &[u8] = include_bytes!("../assets/components/dropzone_dark.png");
     pub const DROPZONE_LIGHT: &[u8] = include_bytes!("../assets/components/dropzone_light.png");
-    pub const INPUT_FIELD_DARK: &[u8] = include_bytes!("../assets/components/input_field_dark.png");
-    pub const INPUT_FIELD_LIGHT: &[u8] = include_bytes!("../assets/components/input_field_light.png");
-    pub const HUD_TOAST_DARK: &[u8] = include_bytes!("../assets/components/hud_toast_dark.png");
-    pub const HUD_TOAST_LIGHT: &[u8] = include_bytes!("../assets/components/hud_toast_light.png");
-    pub const ROW_HOVER_DARK: &[u8] = include_bytes!("../assets/components/row_hover_dark.png");
-    pub const ROW_HOVER_LIGHT: &[u8] = include_bytes!("../assets/components/row_hover_light.png");
-
-    pub const PILL_BTN_DARK: &[u8] = include_bytes!("../assets/components/pill_btn_dark.png");
-    pub const PILL_BTN_HOVER_DARK: &[u8] = include_bytes!("../assets/components/pill_btn_hover_dark.png");
-    pub const PILL_BTN_LIGHT: &[u8] = include_bytes!("../assets/components/pill_btn_light.png");
-    pub const PILL_BTN_HOVER_LIGHT: &[u8] = include_bytes!("../assets/components/pill_btn_hover_light.png");
-    pub const PILL_PRIMARY_DARK: &[u8] = include_bytes!("../assets/components/pill_primary_dark.png");
-    pub const PILL_PRIMARY_HOVER_DARK: &[u8] = include_bytes!("../assets/components/pill_primary_hover_dark.png");
-    pub const PILL_PRIMARY_LIGHT: &[u8] = include_bytes!("../assets/components/pill_primary_light.png");
-    pub const PILL_PRIMARY_HOVER_LIGHT: &[u8] = include_bytes!("../assets/components/pill_primary_hover_light.png");
-    pub const PILL_TINTED_DARK: &[u8] = include_bytes!("../assets/components/pill_tinted_dark.png");
-    pub const PILL_TINTED_LIGHT: &[u8] = include_bytes!("../assets/components/pill_tinted_light.png");
-    pub const PILL_DANGER_HOVER_DARK: &[u8] = include_bytes!("../assets/components/pill_danger_hover_dark.png");
-    pub const PILL_DANGER_HOVER_LIGHT: &[u8] = include_bytes!("../assets/components/pill_danger_hover_light.png");
-
-    pub const CIRCLE_BTN_DARK: &[u8] = include_bytes!("../assets/components/circle_btn_dark.png");
-    pub const CIRCLE_BTN_HOVER_DARK: &[u8] = include_bytes!("../assets/components/circle_btn_hover_dark.png");
-    pub const CIRCLE_BTN_LIGHT: &[u8] = include_bytes!("../assets/components/circle_btn_light.png");
-    pub const CIRCLE_BTN_HOVER_LIGHT: &[u8] = include_bytes!("../assets/components/circle_btn_hover_light.png");
-    pub const CIRCLE_BTN_DANGER_DARK: &[u8] = include_bytes!("../assets/components/circle_btn_danger_dark.png");
-    pub const CIRCLE_BTN_DANGER_LIGHT: &[u8] = include_bytes!("../assets/components/circle_btn_danger_light.png");
-    pub const PLAY_DISC_DARK: &[u8] = include_bytes!("../assets/components/play_disc_dark.png");
-    pub const PLAY_DISC_HOVER_DARK: &[u8] = include_bytes!("../assets/components/play_disc_hover_dark.png");
-    pub const PLAY_DISC_LIGHT: &[u8] = include_bytes!("../assets/components/play_disc_light.png");
-    pub const PLAY_DISC_HOVER_LIGHT: &[u8] = include_bytes!("../assets/components/play_disc_hover_light.png");
-
-    pub const TRACK_RECESSED_DARK: &[u8] = include_bytes!("../assets/components/track_recessed_dark.png");
-    pub const TRACK_RECESSED_LIGHT: &[u8] = include_bytes!("../assets/components/track_recessed_light.png");
-    pub const FILL_ACCENT: &[u8] = include_bytes!("../assets/components/fill_accent.png");
-    pub const FILL_GREEN: &[u8] = include_bytes!("../assets/components/fill_green.png");
-    pub const FILL_AMBER: &[u8] = include_bytes!("../assets/components/fill_amber.png");
-    pub const FILL_DANGER: &[u8] = include_bytes!("../assets/components/fill_danger.png");
-
-    pub const SWITCH_TRACK_DARK: &[u8] = include_bytes!("../assets/components/switch_track_dark.png");
-    pub const SWITCH_TRACK_LIGHT: &[u8] = include_bytes!("../assets/components/switch_track_light.png");
-    pub const SWITCH_TRACK_ON_DARK: &[u8] = include_bytes!("../assets/components/switch_track_on_dark.png");
-    pub const SWITCH_TRACK_ON_LIGHT: &[u8] = include_bytes!("../assets/components/switch_track_on_light.png");
-    pub const GLASS_KNOB: &[u8] = include_bytes!("../assets/components/glass_knob.png");
-    pub const GRABBER_DARK: &[u8] = include_bytes!("../assets/components/grabber_dark.png");
-    pub const GRABBER_LIGHT: &[u8] = include_bytes!("../assets/components/grabber_light.png");
-    pub const SCROLLBAR_THUMB_DARK: &[u8] = include_bytes!("../assets/components/scrollbar_thumb_dark.png");
-    pub const SCROLLBAR_THUMB_LIGHT: &[u8] = include_bytes!("../assets/components/scrollbar_thumb_light.png");
-    pub const NAV_DOT_DARK: &[u8] = include_bytes!("../assets/components/nav_dot_dark.png");
-    pub const NAV_DOT_LIGHT: &[u8] = include_bytes!("../assets/components/nav_dot_light.png");
-    pub const NAV_DOT_ACTIVE_DARK: &[u8] = include_bytes!("../assets/components/nav_dot_active_dark.png");
-    pub const NAV_DOT_ACTIVE_LIGHT: &[u8] = include_bytes!("../assets/components/nav_dot_active_light.png");
-    pub const MEDIA_TILE_DARK: &[u8] = include_bytes!("../assets/components/media_tile_dark.png");
-    pub const MEDIA_TILE_LIGHT: &[u8] = include_bytes!("../assets/components/media_tile_light.png");
-    pub const WATCH_BEZEL_DARK: &[u8] = include_bytes!("../assets/components/watch_bezel_dark.png");
-    pub const WATCH_BEZEL_LIGHT: &[u8] = include_bytes!("../assets/components/watch_bezel_light.png");
-    pub const FOCUS_WELL_DARK: &[u8] = include_bytes!("../assets/components/focus_well_dark.png");
-    pub const FOCUS_WELL_LIGHT: &[u8] = include_bytes!("../assets/components/focus_well_light.png");
 
     pub const SHAPE_PILL_ACTIVE: &[u8] = include_bytes!("../assets/components/shape_pill_active.png");
     pub const SHAPE_PILL_DARK: &[u8] = include_bytes!("../assets/components/shape_pill_dark.png");
@@ -101,26 +31,14 @@ pub mod kit {
     pub const SHAPE_DOCK_DARK: &[u8] = include_bytes!("../assets/components/shape_dock_dark.png");
     pub const SHAPE_DOCK_LIGHT: &[u8] = include_bytes!("../assets/components/shape_dock_light.png");
 
-    pub const SWATCH_FILL_MASK: &[u8] = include_bytes!("../assets/components/swatch_fill_mask.png");
-    pub const SWATCH_BEZEL_DARK: &[u8] = include_bytes!("../assets/components/swatch_bezel_dark.png");
-    pub const SWATCH_BEZEL_LIGHT: &[u8] = include_bytes!("../assets/components/swatch_bezel_light.png");
-    pub const LED_ORB_MASK: &[u8] = include_bytes!("../assets/components/led_orb_mask.png");
-    pub const SPECTRUM_BAR_MASK: &[u8] = include_bytes!("../assets/components/spectrum_bar_mask.png");
-    pub const MINI_WATCH_BEZEL_DARK: &[u8] = include_bytes!("../assets/components/mini_watch_bezel_dark.png");
-    pub const MINI_WATCH_BEZEL_LIGHT: &[u8] = include_bytes!("../assets/components/mini_watch_bezel_light.png");
-    pub const FOCUS_RING_MINI_DARK: &[u8] = include_bytes!("../assets/components/focus_ring_mini_dark.png");
-    pub const FOCUS_RING_MINI_LIGHT: &[u8] = include_bytes!("../assets/components/focus_ring_mini_light.png");
     pub const SETTINGS_SHELL_DARK: &[u8] = include_bytes!("../assets/components/settings_shell_dark.png");
     pub const SETTINGS_SHELL_LIGHT: &[u8] = include_bytes!("../assets/components/settings_shell_light.png");
-    pub const SETTINGS_SIDEBAR_DARK: &[u8] = include_bytes!("../assets/components/settings_sidebar_dark.png");
-    pub const SETTINGS_SIDEBAR_LIGHT: &[u8] = include_bytes!("../assets/components/settings_sidebar_light.png");
     pub const ISLAND_WASH_DARK: &[u8] = include_bytes!("../assets/components/island_wash_dark.png");
     pub const ISLAND_WASH_LIGHT: &[u8] = include_bytes!("../assets/components/island_wash_light.png");
     pub const DIVIDER_DARK: &[u8] = include_bytes!("../assets/components/divider_dark.png");
     pub const DIVIDER_LIGHT: &[u8] = include_bytes!("../assets/components/divider_light.png");
 }
 
-#[allow(dead_code)]
 pub mod peripherals {
     use hi_glass::canvas::Canvas;
     use crate::theme::Palette;
@@ -273,7 +191,6 @@ pub fn draw_peripheral_icon(
     peripherals::draw(c, name, kind, x, y, size, pal, alpha);
 }
 
-#[allow(dead_code)]
 pub mod icons {
     use hi_glass::canvas::{Canvas, Color};
 
@@ -294,34 +211,20 @@ pub mod icons {
     pub const PAUSE: IconDef = IconDef { id: "icon/pause", png: include_bytes!("../assets/icons_png/pause.png") };
     pub const COPY: IconDef = IconDef { id: "icon/copy", png: include_bytes!("../assets/icons_png/copy.png") };
     pub const CHECK: IconDef = IconDef { id: "icon/check", png: include_bytes!("../assets/icons_png/check.png") };
-    pub const REFRESH: IconDef = IconDef { id: "icon/refresh", png: include_bytes!("../assets/icons_png/refresh.png") };
-    pub const ROTATE_CCW: IconDef = IconDef { id: "icon/rotate_ccw", png: include_bytes!("../assets/icons_png/rotate_ccw.png") };
     pub const SLIDERS: IconDef = IconDef { id: "icon/sliders", png: include_bytes!("../assets/icons_png/sliders.png") };
-    pub const PLUS: IconDef = IconDef { id: "icon/plus", png: include_bytes!("../assets/icons_png/plus.png") };
     pub const X: IconDef = IconDef { id: "icon/x", png: include_bytes!("../assets/icons_png/x.png") };
     pub const CHEVRON_LEFT: IconDef = IconDef { id: "icon/chevron_left", png: include_bytes!("../assets/icons_png/chevron_left.png") };
     pub const CHEVRON_RIGHT: IconDef = IconDef { id: "icon/chevron_right", png: include_bytes!("../assets/icons_png/chevron_right.png") };
     pub const SPARKLES: IconDef = IconDef { id: "icon/sparkles", png: include_bytes!("../assets/icons_png/sparkles.png") };
     pub const CPU: IconDef = IconDef { id: "icon/cpu", png: include_bytes!("../assets/icons_png/cpu.png") };
     pub const MESSAGE_SQUARE: IconDef = IconDef { id: "icon/message_square", png: include_bytes!("../assets/icons_png/message_square.png") };
-    pub const EXTERNAL_LINK: IconDef = IconDef { id: "icon/external_link", png: include_bytes!("../assets/icons_png/external_link.png") };
     pub const PIN: IconDef = IconDef { id: "icon/pin", png: include_bytes!("../assets/icons_png/pin.png") };
     pub const PIN_OFF: IconDef = IconDef { id: "icon/pin_off", png: include_bytes!("../assets/icons_png/pin_off.png") };
     pub const ZAP: IconDef = IconDef { id: "icon/zap", png: include_bytes!("../assets/icons_png/zap.png") };
     pub const ACTIVITY: IconDef = IconDef { id: "icon/activity", png: include_bytes!("../assets/icons_png/activity.png") };
     pub const BELL: IconDef = IconDef { id: "icon/bell", png: include_bytes!("../assets/icons_png/bell.png") };
-    pub const TRASH: IconDef = IconDef { id: "icon/trash", png: include_bytes!("../assets/icons_png/trash.png") };
-    pub const DOWNLOAD: IconDef = IconDef { id: "icon/download", png: include_bytes!("../assets/icons_png/download.png") };
     pub const LAYERS: IconDef = IconDef { id: "icon/layers", png: include_bytes!("../assets/icons_png/layers.png") };
     pub const GLOBE: IconDef = IconDef { id: "icon/globe", png: include_bytes!("../assets/icons_png/globe.png") };
-    pub const MOUSE: IconDef = IconDef { id: "icon/mouse", png: include_bytes!("../assets/icons_png/mouse.png") };
-    pub const HEADPHONES: IconDef = IconDef { id: "icon/headphones", png: include_bytes!("../assets/icons_png/headphones.png") };
-    pub const KEYBOARD: IconDef = IconDef { id: "icon/keyboard", png: include_bytes!("../assets/icons_png/keyboard.png") };
-    pub const GAMEPAD: IconDef = IconDef { id: "icon/gamepad", png: include_bytes!("../assets/icons_png/gamepad.png") };
-    pub const LAPTOP: IconDef = IconDef { id: "icon/laptop", png: include_bytes!("../assets/icons_png/laptop.png") };
-    pub const SMARTPHONE: IconDef = IconDef { id: "icon/smartphone", png: include_bytes!("../assets/icons_png/smartphone.png") };
-    pub const SPEAKER: IconDef = IconDef { id: "icon/speaker", png: include_bytes!("../assets/icons_png/speaker.png") };
-    pub const BLUETOOTH: IconDef = IconDef { id: "icon/bluetooth", png: include_bytes!("../assets/icons_png/bluetooth.png") };
     pub const UPLOAD: IconDef = IconDef { id: "icon/upload", png: include_bytes!("../assets/icons_png/upload.png") };
     pub const CHEVRON_UP: IconDef = IconDef { id: "icon/chevron_up", png: include_bytes!("../assets/icons_png/chevron_up.png") };
     pub const FILE: IconDef = IconDef { id: "icon/file", png: include_bytes!("../assets/icons_png/file.png") };
@@ -330,6 +233,8 @@ pub mod icons {
     pub fn draw(c: &mut Canvas<'_>, icon: IconDef, x: f32, y: f32, size: f32, color: Color) {
         c.draw_png_tinted(icon.id, icon.png, x, y, size, size, color);
     }
+
+    pub const CHEVRON_DOWN: IconDef = IconDef { id: "icon/chevron_down", png: include_bytes!("../assets/icons_png/chevron_down.png") };
 
     pub fn draw_rotated(
         c: &mut Canvas<'_>,
@@ -357,17 +262,9 @@ pub fn tab_icon(tab: WidgetTab) -> icons::IconDef {
         WidgetTab::Inbox => icons::BELL,
         WidgetTab::Plugins => icons::CPU,
         WidgetTab::Clock => icons::GLOBE,
+        WidgetTab::Tandem => icons::MIC,
+        WidgetTab::Screen => icons::PLAY,
     }
-}
-
-/// Computes exact width for a tabular time string (`HH:MM`, `HH:MM:SS`, `MM:SS`).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn tabular_time_width(text: &str, size: f32) -> f32 {
-    let digit_w = size * 0.68;
-    let colon_w = (digit_w * 0.44).clamp(size * 0.24, size * 0.42);
-    text.chars()
-        .map(|ch| if ch == ':' { colon_w } else { digit_w })
-        .sum()
 }
 
 /// Renders a time string with equal-width tabular digit cells and mathematically centered
@@ -402,6 +299,7 @@ pub fn draw_tabular_time(
         TextAlign::Center => x + (w - total_w) * 0.5,
         TextAlign::Right => x + (w - total_w),
     };
+    let colon_color = if c.is_flat() { color.with_alpha(color.a.min(colon_color.a)) } else { colon_color };
     let cy = y + h * 0.5;
     let dot_r = (size * 0.082).clamp(1.15, 2.3);
     let dot_dy = (size * 0.165).clamp(2.2, 5.0);
@@ -496,8 +394,8 @@ pub fn draw_mini_clock(
     cx: f32,
     cy: f32,
     r: f32,
-    hour: u32,
-    min: u32,
+    hour: i8,
+    min: i8,
     sec_f: f32,
     ink: Color,
     accent: Color,
@@ -525,8 +423,8 @@ pub fn draw_watch_dial(
     cx: f32,
     cy: f32,
     r: f32,
-    hour: u32,
-    min: u32,
+    hour: i8,
+    min: i8,
     sec_f: f32,
     ink: Color,
     accent: Color,
@@ -543,7 +441,9 @@ pub fn draw_watch_dial(
     } else {
         Color::rgba(0.89, 0.87, 0.83, a)
     };
-    c.draw_liquid_glass_box(cx - r - 2.0, cy - r - 2.0, (r + 2.0) * 2.0, (r + 2.0) * 2.0, r + 2.0, bezel, GlassKind::Convex, 0.15, is_dark, 0.30);
+    if !c.is_flat() {
+        c.draw_liquid_glass_box(cx - r - 2.0, cy - r - 2.0, (r + 2.0) * 2.0, (r + 2.0) * 2.0, r + 2.0, bezel, GlassKind::Convex, 0.15, is_dark, 0.30);
+    }
     c.draw_liquid_glass_box(cx - r + 1.5, cy - r + 1.5, (r - 1.5) * 2.0, (r - 1.5) * 2.0, r - 1.5, well, GlassKind::Concave, 0.0, is_dark, 0.48);
 
     for i in 0..12 {
@@ -616,6 +516,11 @@ pub fn draw_glass_pill_btn(
     let hov = if hovered { 1.0 } else { 0.0 };
     let r = h * 0.5;
     let text_col = match style {
+        PillStyle::Primary | PillStyle::Tinted | PillStyle::DangerHover if c.is_flat() => {
+            let col = if style == PillStyle::DangerHover { pal.danger } else { pal.accent };
+            c.fill_round_rect(x, y, w, h, r, col.with_alpha((0.22 + 0.08 * hov) * a));
+            col.with_alpha(a)
+        }
         PillStyle::Primary => {
             c.draw_liquid_glass_box(x, y, w, h, r, pal.accent.with_alpha(a), GlassKind::Jewel, hov, pal.is_dark, 0.70);
             Color::rgba(1.0, 0.99, 0.98, a)
@@ -689,6 +594,10 @@ pub fn draw_circle_glass_btn(c: &mut Canvas<'_>, x: f32, y: f32, d: f32, hovered
 }
 
 pub fn draw_circle_danger_btn(c: &mut Canvas<'_>, x: f32, y: f32, d: f32, pal: &Palette, a: f32) {
+    if c.is_flat() {
+        c.fill_round_rect(x, y, d, d, d * 0.5, pal.danger.with_alpha(0.24 * a));
+        return;
+    }
     c.draw_liquid_glass_box(x, y, d, d, d * 0.5, pal.danger.with_alpha(a), GlassKind::Jewel, 0.45, pal.is_dark, 0.52);
 }
 
@@ -835,6 +744,10 @@ pub fn draw_status_led(c: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, color: Colo
 }
 
 pub fn draw_divider(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, pal: &Palette, alpha: f32) {
+    if c.is_flat() {
+        c.fill_round_rect(x, y, w, 1.0, 0.0, pal.hairline.with_alpha(pal.hairline.a * alpha));
+        return;
+    }
     let (id, bytes) = if pal.is_dark {
         ("kit/divider_dark", kit::DIVIDER_DARK)
     } else {
@@ -844,6 +757,9 @@ pub fn draw_divider(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, pal: &Palette, a
 }
 
 pub fn draw_settings_shell(c: &mut Canvas<'_>, w: f32, h: f32, pal: &Palette, alpha: f32) {
+    if c.is_flat() {
+        return;
+    }
     let (id, bytes) = if pal.is_dark {
         ("kit/settings_shell_dark", kit::SETTINGS_SHELL_DARK)
     } else {
@@ -853,6 +769,10 @@ pub fn draw_settings_shell(c: &mut Canvas<'_>, w: f32, h: f32, pal: &Palette, al
 }
 
 pub fn draw_settings_sidebar(c: &mut Canvas<'_>, w: f32, h: f32, pal: &Palette, alpha: f32) {
+    if c.is_flat() {
+        c.fill_round_rect(w - 1.0, 0.0, 1.0, h, 0.0, pal.hairline.with_alpha(pal.hairline.a * alpha));
+        return;
+    }
     let tint = if pal.is_dark {
         Color::rgba(0.06, 0.07, 0.08, alpha)
     } else {
@@ -861,8 +781,10 @@ pub fn draw_settings_sidebar(c: &mut Canvas<'_>, w: f32, h: f32, pal: &Palette, 
     c.draw_liquid_glass_box(0.0, 0.0, w, h, 0.0, tint, GlassKind::Concave, 0.0, pal.is_dark, 0.45);
 }
 
-#[allow(dead_code)]
 pub fn draw_island_wash(c: &mut Canvas<'_>, x: f32, y: f32, w: f32, h: f32, pal: &Palette, alpha: f32) {
+    if c.is_flat() {
+        return;
+    }
     let (id, bytes) = if pal.is_dark {
         ("kit/island_wash_dark", kit::ISLAND_WASH_DARK)
     } else {
@@ -892,7 +814,9 @@ pub fn draw_progress_bar(
     pal: &Palette,
     a: f32,
 ) {
-    let track_col = if pal.is_dark {
+    let track_col = if c.is_flat() && pal.is_dark {
+        Color::rgba(0.20, 0.20, 0.20, a)
+    } else if pal.is_dark {
         Color::rgba(0.07, 0.08, 0.09, a)
     } else {
         Color::rgba(0.84, 0.83, 0.80, a)
@@ -921,6 +845,10 @@ pub fn draw_media_tile(c: &mut Canvas<'_>, x: f32, y: f32, s: f32, pal: &Palette
 }
 
 pub fn draw_focus_well(c: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, pal: &Palette, a: f32) {
+    if c.is_flat() {
+        c.draw_arc(cx, cy, r - 6.0, -90.0, 359.8, 4.5, pal.big_text.with_alpha(0.14 * a));
+        return;
+    }
     let outer = if pal.is_dark {
         Color::rgba(0.07, 0.08, 0.09, a)
     } else {
@@ -937,6 +865,9 @@ pub fn draw_focus_well(c: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, pal: &Palet
 }
 
 pub fn draw_focus_tip_orb(c: &mut Canvas<'_>, cx: f32, cy: f32, d: f32, a: f32) {
+    if c.is_flat() {
+        return;
+    }
     c.draw_liquid_orb(cx, cy, d * 0.5, Color::rgba(0.98, 0.99, 1.0, a), false, 0.65, true);
 }
 
@@ -959,7 +890,9 @@ pub fn draw_glass_slider(
     let track_y = y + 4.5;
     let v = val.clamp(0.0, 1.0);
 
-    let track_col = if pal.is_dark {
+    let track_col = if c.is_flat() && pal.is_dark {
+        Color::rgba(0.20, 0.20, 0.20, a)
+    } else if pal.is_dark {
         Color::rgba(0.07, 0.08, 0.09, a)
     } else {
         Color::rgba(0.84, 0.83, 0.80, a)
@@ -974,7 +907,7 @@ pub fn draw_glass_slider(
     let kx = tx + tw * v;
     let ky = track_y + track_h * 0.5;
     let knob_r = if hovered { 7.8 } else { 6.8 };
-    let knob_col = Color::rgba(0.98, 0.99, 1.0, a);
+    let knob_col = if c.is_flat() { pal.knob().with_alpha(a) } else { Color::rgba(0.98, 0.99, 1.0, a) };
     c.draw_liquid_orb(kx, ky, knob_r, knob_col, false, if hovered { 1.0 } else { 0.2 }, pal.is_dark);
 }
 
@@ -994,20 +927,4 @@ pub fn draw_liquid_switch(c: &mut Canvas<'_>, x: f32, y: f32, t: f32, pal: &Pale
     let kx = x + 11.0 + t * 20.0;
     let ky = y + 11.0;
     c.draw_liquid_orb(kx, ky, 8.2, Color::rgba(0.99, 0.99, 1.0, 1.0), false, t * 0.3, pal.is_dark);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tabular_time_width_is_uniform_for_all_digits() {
-        let w1 = tabular_time_width("11:11", 28.0);
-        let w2 = tabular_time_width("08:59", 28.0);
-        assert!((w1 - w2).abs() < 1e-4);
-
-        let w3 = tabular_time_width("13:55:09", 24.0);
-        let w4 = tabular_time_width("00:00:00", 24.0);
-        assert!((w3 - w4).abs() < 1e-4);
-    }
 }

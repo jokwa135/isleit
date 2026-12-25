@@ -623,11 +623,22 @@ impl UiGpuRenderer {
         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
         data: &[u8],
     ) -> Result<ID3D11ShaderResourceView> {
+        Self::create_srv_from_levels(device, w, h, format, &[(pitch, data)])
+    }
+
+    /// `levels` holds the picture and then each smaller copy, half the size of the one before.
+    fn create_srv_from_levels(
+        device: &ID3D11Device,
+        w: u32,
+        h: u32,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        levels: &[(u32, &[u8])],
+    ) -> Result<ID3D11ShaderResourceView> {
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
-                MipLevels: 1,
+                MipLevels: levels.len() as u32,
                 ArraySize: 1,
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -635,13 +646,12 @@ impl UiGpuRenderer {
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 ..Default::default()
             };
-            let init = D3D11_SUBRESOURCE_DATA {
-                pSysMem: data.as_ptr() as *const _,
-                SysMemPitch: pitch,
-                SysMemSlicePitch: pitch * h,
-            };
+            let init: Vec<_> = levels
+                .iter()
+                .map(|(pitch, data)| D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr() as *const _, SysMemPitch: *pitch, SysMemSlicePitch: 0 })
+                .collect();
             let mut tex = None;
-            device.CreateTexture2D(&desc, Some(&init), Some(&mut tex))?;
+            device.CreateTexture2D(&desc, Some(init.as_ptr()), Some(&mut tex))?;
             let tex = tex.unwrap();
             let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
@@ -649,7 +659,7 @@ impl UiGpuRenderer {
                 Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_SRV {
                         MostDetailedMip: 0,
-                        MipLevels: 1,
+                        MipLevels: levels.len() as u32,
                     },
                 },
             };
@@ -791,6 +801,24 @@ impl UiGpuRenderer {
         let srv = Self::create_srv_from_bytes(&self.device, w, h, w * 4, DXGI_FORMAT_B8G8R8A8_UNORM, &bgra).ok()?;
         self.bitmaps.insert(id, (srv.clone(), w, h));
         Some((srv, w, h))
+    }
+
+    /// A PNG or JPEG kept with smaller copies, so it stays smooth when drawn far below its own size.
+    fn get_picture_srv(&mut self, id: &'static str, bytes: &[u8]) -> Option<ID3D11ShaderResourceView> {
+        if let Some((srv, ..)) = self.bitmaps.get(id) {
+            return Some(srv.clone());
+        }
+        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let mut levels = vec![(w, h, rgba_to_premul_bgra(img.as_raw()))];
+        while let Some((lw, lh, px)) = levels.last().filter(|l| l.0 > 1 && l.1 > 1) {
+            let next = (lw / 2, lh / 2, halve(px, *lw as usize, *lh as usize));
+            levels.push(next);
+        }
+        let data: Vec<_> = levels.iter().map(|(w, _, px)| (w * 4, px.as_slice())).collect();
+        let srv = Self::create_srv_from_levels(&self.device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, &data).ok()?;
+        self.bitmaps.insert(id, (srv.clone(), w, h));
+        Some(srv)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1060,6 +1088,26 @@ fn separable_gaussian_blur(src: &[u8], w: usize, h: usize, radius: usize, gain: 
         .collect()
 }
 
+/// Size of a PNG or JPEG, if it can be opened.
+pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::load_from_memory(bytes).ok().map(|i| (i.width(), i.height()))
+}
+
+/// A copy half the size, each pixel the average of four.
+fn halve(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(px.len() / 4);
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let at = (y * 2 * w + x * 2) * 4;
+            for i in at..at + 4 {
+                let sum = px[i] as u32 + px[i + 4] as u32 + px[i + w * 4] as u32 + px[i + w * 4 + 4] as u32;
+                out.push(((sum + 2) / 4) as u8);
+            }
+        }
+    }
+    out
+}
+
 fn rgba_to_premul_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = Vec::with_capacity(rgba.len());
     for px in rgba.as_chunks::<4>().0 {
@@ -1072,16 +1120,39 @@ fn rgba_to_premul_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra
 }
 
+/// Flat stand-in for a glass box. Greys become a light veil on dark surfaces (a dark one on
+/// light surfaces) as strong as the glass tint was bright; colors stay, tinted when recessed.
+fn flat_fill(tint: Color, kind: GlassKind, hover: f32, is_dark: bool) -> Color {
+    if kind == GlassKind::Jewel {
+        return tint;
+    }
+    let (hi, lo) = (tint.r.max(tint.g).max(tint.b), tint.r.min(tint.g).min(tint.b));
+    if hi - lo > 0.12 {
+        return tint.with_alpha(tint.a * 0.22);
+    }
+    let lift = if kind == GlassKind::Convex { 0.07 * hover } else { 0.0 };
+    let (ink, strength) = if is_dark {
+        (1.0, 0.04 + 0.65 * hi)
+    } else {
+        (0.0, 0.05 + 0.65 * (1.0 - hi))
+    };
+    Color::rgba(ink, ink, ink, tint.a * (strength + lift))
+}
+
 /// Active per-frame D3D11 + DirectWrite UI drawing surface in CSS (DIP) coordinates.
 pub struct Canvas<'a> {
     ui: &'a mut UiGpuRenderer,
     win_w: u32,
     win_h: u32,
     scale: f32,
-    default_font: String,
     backdrop_srv: ID3D11ShaderResourceView,
     backdrop_size: (u32, u32),
+    flat: bool,
+    alpha: f32,
     transform: [f32; 6],
+    /// Pixels per unit that text is rendered at; animated scales stretch it instead of rendering again.
+    raster: f32,
+    max_radius: f32,
     verts: Vec<UiVertex>,
     current_srv: Option<ID3D11ShaderResourceView>,
     scissor_stack: Vec<RECT>,
@@ -1096,9 +1167,9 @@ impl<'a> Canvas<'a> {
         win_w: u32,
         win_h: u32,
         scale: f32,
-        font: &str,
         backdrop_srv: ID3D11ShaderResourceView,
         backdrop_size: (u32, u32),
+        flat: bool,
     ) -> Self {
         let s = scale.max(0.5);
         Self {
@@ -1106,10 +1177,13 @@ impl<'a> Canvas<'a> {
             win_w: win_w.max(2),
             win_h: win_h.max(2),
             scale: s,
-            default_font: font.to_string(),
             backdrop_srv,
             backdrop_size: (backdrop_size.0.max(2), backdrop_size.1.max(2)),
+            flat,
+            alpha: 1.0,
             transform: [s, 0.0, 0.0, s, 0.0, 0.0],
+            raster: s,
+            max_radius: f32::MAX,
             verts: Vec::with_capacity(1024),
             current_srv: None,
             scissor_stack: Vec::new(),
@@ -1159,6 +1233,11 @@ impl<'a> Canvas<'a> {
     fn flush(&mut self) {
         if self.verts.is_empty() {
             return;
+        }
+        if self.alpha < 1.0 {
+            for v in &mut self.verts {
+                v.col[3] *= self.alpha;
+            }
         }
         unsafe {
             if self.verts.len() > self.ui.vb_cap {
@@ -1270,6 +1349,20 @@ impl<'a> Canvas<'a> {
         ]);
     }
 
+    /// Text lands on whole pixels when nothing stretches it, or every letter would blur over two.
+    fn push_text(&mut self, x: f32, y: f32, w: f32, h: f32, col: [f32; 4]) {
+        let (m, r) = (self.transform, self.raster);
+        let first = self.verts.len();
+        self.push_quad(x, y, x + w, y + h, 0.0, 0.0, 1.0, 1.0, col, [0.0, 0.0, 0.0, 1.0]);
+        if m[1] == 0.0 && m[2] == 0.0 && (m[0] / r - 1.0).abs() < 0.012 && (m[3] / r - 1.0).abs() < 0.012 {
+            let at = self.xform(x, y).map(f32::round);
+            let size = [(w * r).round(), (h * r).round()];
+            for v in &mut self.verts[first..] {
+                v.pos = [at[0] + v.uv[0] * size[0], at[1] + v.uv[1] * size[1]];
+            }
+        }
+    }
+
     fn push_capsule_px(&mut self, ax: f32, ay: f32, bx: f32, by: f32, stroke_px: f32, col: [f32; 4]) {
         let dx = bx - ax;
         let dy = by - ay;
@@ -1304,18 +1397,41 @@ impl<'a> Canvas<'a> {
         ]);
     }
 
-    pub fn set_font(&mut self, font: &str) {
-        self.default_font = font.to_string();
+    /// Fades everything drawn after this call.
+    pub fn set_alpha(&mut self, alpha: f32) {
+        self.flush();
+        self.alpha = alpha.clamp(0.0, 1.0);
     }
 
-    pub fn set_scale_around(&mut self, cx: f32, cy: f32, sx: f32, sy: f32) {
+    /// Caps the corner radius of everything drawn next, for looks with square corners.
+    pub fn set_max_radius(&mut self, r: f32) {
+        self.max_radius = r;
+    }
+
+    /// Draws in units of `zoom` px from here on, scaled by `s` around `(cx, cy)` (given in px).
+    pub fn set_zoom(&mut self, zoom: f32, cx: f32, cy: f32, s: f32) {
+        let k = self.scale * s;
+        self.transform = [k * zoom, 0.0, 0.0, k * zoom, self.scale * cx * (1.0 - s), self.scale * cy * (1.0 - s)];
+        self.raster = self.scale * zoom;
+    }
+
+    /// Stretches and shears `[xx, xy, yx, yy]` what is drawn next, keeping `(cx, cy)` in place.
+    pub fn set_warp(&mut self, cx: f32, cy: f32, m: [f32; 4]) {
         let s = self.scale;
-        self.transform = [s * sx, 0.0, 0.0, s * sy, s * (cx - cx * sx), s * (cy - cy * sy)];
+        self.transform = [
+            s * m[0],
+            s * m[1],
+            s * m[2],
+            s * m[3],
+            s * (cx - m[0] * cx - m[2] * cy),
+            s * (cy - m[1] * cx - m[3] * cy),
+        ];
     }
 
     pub fn reset_transform(&mut self) {
         let s = self.scale;
         self.transform = [s, 0.0, 0.0, s, 0.0, 0.0];
+        self.raster = s;
     }
 
     pub fn push_clip_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32) {
@@ -1428,6 +1544,45 @@ impl<'a> Canvas<'a> {
         ]);
     }
 
+    /// Draws the part `uv` (left, top, right, bottom) of a picture on a bent surface of `grid` by `grid` cells.
+    /// `place` says where a point goes, given -1 to 1 rightward and upward from the middle.
+    pub fn draw_picture(
+        &mut self,
+        id: &'static str,
+        bytes: &[u8],
+        uv: [f32; 4],
+        grid: usize,
+        alpha: f32,
+        place: impl Fn(f32, f32) -> (f32, f32),
+    ) {
+        if alpha <= 0.002 {
+            return;
+        }
+        let Some(srv) = self.ui.get_picture_srv(id, bytes) else {
+            return;
+        };
+        self.ensure_srv(Some(srv));
+        let col = [1.0, 1.0, 1.0, alpha.min(1.0)];
+        let at = |i: usize, j: usize| {
+            let (u, v) = (i as f32 / grid as f32, j as f32 / grid as f32);
+            let (x, y) = place(u * 2.0 - 1.0, 1.0 - v * 2.0);
+            UiVertex {
+                pos: self.xform(x, y),
+                uv: [uv[0] + (uv[2] - uv[0]) * u, uv[1] + (uv[3] - uv[1]) * v],
+                col,
+                ext: [0.0; 4],
+                aux: [0.0; 4],
+            }
+        };
+        let mut verts = Vec::with_capacity(grid * grid * 6);
+        for j in 0..grid {
+            for i in 0..grid {
+                verts.extend([at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        self.verts.append(&mut verts);
+    }
+
     pub fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, stroke_w: f32, color: Color) {
         if color.a <= 0.002 {
             return;
@@ -1487,6 +1642,33 @@ impl<'a> Canvas<'a> {
         ]);
     }
 
+    /// True for the solid look: glass boxes, orbs, tubes and arcs draw as flat fills without glow.
+    pub fn is_flat(&self) -> bool {
+        self.flat
+    }
+
+    pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+        if color.a <= 0.002 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.ensure_srv(None);
+        let sc = self.current_scale_mag();
+        let (hx, hy) = (w * 0.5 * sc, h * 0.5 * sc);
+        let pad = 1.0 / sc;
+        self.push_quad(
+            x - pad,
+            y - pad,
+            x + w + pad,
+            y + h + pad,
+            -(hx + 1.0),
+            -(hy + 1.0),
+            hx + 1.0,
+            hy + 1.0,
+            color.to_arr(),
+            [hx, hy, r.min(w * 0.5).min(h * 0.5).min(self.max_radius) * sc, 9.0],
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_glass_box(
         &mut self,
@@ -1502,6 +1684,10 @@ impl<'a> Canvas<'a> {
         tint_mix: f32,
     ) {
         if tint.a <= 0.002 || w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        if self.flat {
+            self.fill_round_rect(x, y, w, h, r, flat_fill(tint, kind, hover, is_dark));
             return;
         }
         self.ensure_srv(None);
@@ -1551,6 +1737,10 @@ impl<'a> Canvas<'a> {
         if tint.a <= 0.002 || r <= 0.4 {
             return;
         }
+        if self.flat {
+            self.fill_round_rect(cx - r, cy - r, r * 2.0, r * 2.0, r, tint);
+            return;
+        }
         self.ensure_srv(None);
         let sc = self.current_scale_mag();
         let r_px = r * sc;
@@ -1579,6 +1769,10 @@ impl<'a> Canvas<'a> {
     pub fn draw_liquid_tube(&mut self, x: f32, y: f32, w: f32, h: f32, col: Color, alpha: f32) {
         let a = (col.a * alpha).clamp(0.0, 1.0);
         if a <= 0.002 || w <= 0.8 || h <= 0.8 {
+            return;
+        }
+        if self.flat {
+            self.fill_round_rect(x, y, w, h, w.min(h) * 0.5, col.with_alpha(a));
             return;
         }
         self.ensure_srv(None);
@@ -1621,6 +1815,10 @@ impl<'a> Canvas<'a> {
         stroke_w: f32,
         color: Color,
     ) {
+        if self.flat {
+            self.draw_arc(cx, cy, r, start_deg, sweep_deg, stroke_w, color);
+            return;
+        }
         if color.a <= 0.002 || r <= 0.5 || sweep_deg.abs() < 0.5 {
             return;
         }
@@ -1717,7 +1915,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_radial_glow(&mut self, cx: f32, cy: f32, radius: f32, inner_color: Color) {
-        if radius <= 1.0 || inner_color.a <= 0.002 {
+        if self.flat || radius <= 1.0 || inner_color.a <= 0.002 {
             return;
         }
         self.ensure_srv(None);
@@ -1736,7 +1934,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws a cached Lucide/FigCraft 24x24 SVG icon at `(x, y)` with uniform `size`.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_svg_icon(
         &mut self,
         id: &'static str,
@@ -1751,7 +1949,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws a cached Lucide/FigCraft 24x24 SVG icon centered at `(cx, cy)` rotated by `angle_deg`.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_svg_icon_rotated(
         &mut self,
         id: &'static str,
@@ -1811,23 +2009,6 @@ impl<'a> Canvas<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text(
-        &mut self,
-        text: &str,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        size: f32,
-        weight: FontWeight,
-        color: Color,
-        align: TextAlign,
-    ) {
-        let fam = self.default_font.clone();
-        self.draw_text_font(&fam, text, x, y, w, h, size, weight, color, align);
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_font(
         &mut self,
         font: &str,
@@ -1844,7 +2025,7 @@ impl<'a> Canvas<'a> {
         if text.is_empty() || color.a <= 0.002 || w <= 1.0 || h <= 1.0 {
             return;
         }
-        let scale_mag = self.current_scale_mag();
+        let scale_mag = self.raster;
         let CachedText::Glyphs { srv, off_x, off_y, w: tw, h: th } =
             self.ui.get_text_cached(font, text, w, h, size, weight, align, scale_mag)
         else {
@@ -1853,37 +2034,7 @@ impl<'a> Canvas<'a> {
         self.ensure_srv(Some(srv));
         let qx = x + off_x;
         let qy = y + off_y;
-        self.push_quad(
-            qx,
-            qy,
-            qx + tw,
-            qy + th,
-            0.0,
-            0.0,
-            1.0,
-            1.0,
-            color.to_arr(),
-            [0.0, 0.0, 0.0, 1.0],
-        );
-    }
-
-    /// Draws crisp text with a soft, feathered 2-ring radial glow halo (zero hard ghost edges).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_glow_text(
-        &mut self,
-        text: &str,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        size: f32,
-        weight: FontWeight,
-        color: Color,
-        glow: Option<([f32; 3], f32)>,
-        align: TextAlign,
-    ) {
-        let fam = self.default_font.clone();
-        self.draw_glow_text_font(&fam, text, x, y, w, h, size, weight, color, glow, align);
+        self.push_text(qx, qy, tw, th, color.to_arr());
     }
 
     /// Draws crisp text in `font` with a true Gaussian-blurred luminous halo.
@@ -1905,8 +2056,9 @@ impl<'a> Canvas<'a> {
         if text.is_empty() || color.a <= 0.002 || w <= 1.0 || h <= 1.0 {
             return;
         }
-        let scale_mag = self.current_scale_mag();
+        let scale_mag = self.raster;
         if let Some((rgb, intensity)) = glow
+            && !self.flat
             && intensity > 0.01
             && let CachedText::Glyphs { srv, off_x, off_y, w: gw, h: gh } =
                 self.ui.get_text_glow_cached(font, text, w, h, size, weight, align, scale_mag)
@@ -1926,7 +2078,7 @@ impl<'a> Canvas<'a> {
         self.ensure_srv(Some(srv));
         let qx = x + off_x;
         let qy = y + off_y;
-        self.push_quad(qx, qy, qx + tw, qy + th, 0.0, 0.0, 1.0, 1.0, color.to_arr(), [0.0, 0.0, 0.0, 1.0]);
+        self.push_text(qx, qy, tw, th, color.to_arr());
     }
 
     #[allow(clippy::too_many_arguments)]

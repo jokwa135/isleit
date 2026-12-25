@@ -2,19 +2,17 @@
 //! Keeps the island always-on-top, excluded from taskbar/Alt-Tab, and non-activating
 //! on mouse click so clicking or dragging never steals focus from games or active apps.
 
-use std::sync::Mutex;
-
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK,
     DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, RGN_OR, SetWindowRgn,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResetEvent, SetEvent,
@@ -22,125 +20,17 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_WNDPROC,
+    FindWindowExW, FindWindowW, GWL_EXSTYLE,
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HWND_TOPMOST, IsIconic, IsWindowVisible, RemovePropW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SetPropW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WNDPROC,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
-const MA_NOACTIVATE: isize = 3;
-
-static PREV_PROCS: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
-
 fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut _)
-}
-
-/// Computes the extended window style for an island window.
-pub fn island_ex_style(ex: u32) -> u32 {
-    (ex | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) & !WS_EX_APPWINDOW.0
-}
-
-unsafe extern "system" fn island_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
-    if msg == WM_MOUSEACTIVATE {
-        return LRESULT(MA_NOACTIVATE);
-    }
-    if msg == WM_NCCALCSIZE {
-        return LRESULT(0);
-    }
-    let key = hwnd.0 as isize;
-    let prev = {
-        let mut guard = PREV_PROCS.lock().unwrap_or_else(|p| p.into_inner());
-        let found = guard.iter().find(|(h, _)| *h == key).map(|(_, p)| *p);
-        if msg == WM_NCDESTROY {
-            guard.retain(|(h, _)| *h != key);
-        }
-        found
-    };
-    match prev {
-        Some(p) => unsafe {
-            let proc_fn: WNDPROC = std::mem::transmute(p);
-            CallWindowProcW(proc_fn, hwnd, msg, wp, lp)
-        },
-        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    }
-}
-
-/// Converts a GPUI window HWND into a frameless, non-activating, topmost island.
-pub fn make_island(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    let h = hwnd_of(hwnd);
-    unsafe {
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-        SetWindowLongPtrW(h, GWL_EXSTYLE, island_ex_style(ex) as isize);
-
-        // Disable DWM border, rounding, and Aero Peek so HyperGlass owns the silhouette
-        let ncrp = DWMNCRP_DISABLED.0 as u32;
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_NCRENDERING_POLICY,
-            &ncrp as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let corner = DWMWCP_DONOTROUND.0 as u32;
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let border = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_BORDER_COLOR,
-            &border as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let peek: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_EXCLUDED_FROM_PEEK,
-            &peek as *const i32 as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
-
-        // Install non-activating, frameless WndProc once
-        let already = PREV_PROCS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .any(|(k, _)| *k == hwnd);
-        if !already {
-            let old = SetWindowLongPtrW(h, GWLP_WNDPROC, island_wnd_proc as *const () as isize);
-            if old != 0 {
-                PREV_PROCS
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((hwnd, old));
-            }
-        }
-
-        let _ = SetWindowPos(
-            h,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
-        );
-    }
 }
 
 /// Moves and resizes the island window without activating it.
@@ -241,11 +131,6 @@ pub fn set_click_through(hwnd: isize, transparent: bool) {
     }
 }
 
-/// Returns true if the primary mouse button (`VK_LBUTTON`) is currently pressed.
-pub fn is_left_mouse_down() -> bool {
-    unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 }
-}
-
 /// Returns true if either primary or secondary mouse button was clicked since the last poll
 /// (catches fast clicks between frames via `0x0001` bit) or is currently pressed (`0x8000`).
 pub fn poll_outside_click() -> (bool, bool) {
@@ -256,6 +141,11 @@ pub fn poll_outside_click() -> (bool, bool) {
         let edge_since_poll = ((l | r) & 0x0001) != 0;
         (down, edge_since_poll)
     }
+}
+
+/// True while either Ctrl key (`VK_CONTROL`) is down.
+pub fn ctrl_held() -> bool {
+    unsafe { GetAsyncKeyState(0x11) < 0 }
 }
 
 /// Returns true if Escape (`VK_ESCAPE`) was pressed since the last poll.
@@ -274,44 +164,6 @@ pub fn window_rect_px(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
             Some((r.left, r.top, r.right, r.bottom))
         } else {
             None
-        }
-    }
-}
-
-/// Clips the window's hit-test region to the visible pill/notch silhouette so every pixel
-/// outside passes mouse clicks straight through to underlying windows in other processes.
-#[allow(dead_code)]
-pub fn set_hit_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32, radius_px: i32, is_notch: bool) {
-    if hwnd == 0 || w <= 0 || h <= 0 {
-        clear_hit_region(hwnd);
-        return;
-    }
-    unsafe {
-        let d = (radius_px * 2).min(w).min(h).max(2);
-        let rgn = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, d, d);
-        if !rgn.is_invalid() {
-            if is_notch && h > 4 {
-                let top_rgn = CreateRectRgn(x, y, x + w + 1, y + (h / 2) + 1);
-                if !top_rgn.is_invalid() {
-                    let _ = CombineRgn(Some(rgn), Some(rgn), Some(top_rgn), RGN_OR);
-                    let _ = DeleteObject(top_rgn.into());
-                }
-            }
-            let _ = SetWindowRgn(hwnd_of(hwnd), Some(rgn), false);
-        }
-    }
-}
-
-/// Sets an empty 0x0 window region when tucked so zero pixels can intercept desktop clicks.
-#[allow(dead_code)]
-pub fn clear_hit_region(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    unsafe {
-        let rgn = CreateRectRgn(0, 0, 0, 0);
-        if !rgn.is_invalid() {
-            let _ = SetWindowRgn(hwnd_of(hwnd), Some(rgn), false);
         }
     }
 }
@@ -351,6 +203,21 @@ pub fn mark_glass_window(hwnd: isize, on: bool) {
             let _ = SetPropW(h, w!("rustyfiles.glass.v1"), Some(HANDLE(pid as usize as *mut _)));
         } else {
             let _ = RemovePropW(h, w!("rustyfiles.glass.v1"));
+        }
+    }
+}
+
+/// Blocks until the next screen refresh when a frame that began at `start` finished well before it.
+/// `Present` alone often returns at once for cheap frames, which would spin the loop.
+pub fn pace_frame(start: std::time::Instant) {
+    let early = |ms| start.elapsed() < std::time::Duration::from_millis(ms);
+    if early(4) {
+        unsafe {
+            let _ = DwmFlush();
+        }
+        // The flush does not wait while the display is off
+        if early(1) {
+            std::thread::sleep(std::time::Duration::from_millis(4));
         }
     }
 }
@@ -622,6 +489,11 @@ pub fn ensure_topmost(hwnd: isize) {
     }
 }
 
+/// Returns true when any part of the window is on a connected monitor.
+pub fn is_on_screen(hwnd: isize) -> bool {
+    unsafe { !MonitorFromWindow(hwnd_of(hwnd), MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
 /// Returns the primary monitor bounds `(left, top, width, height)` in physical pixels.
 pub fn primary_monitor_rect() -> (i32, i32, i32, i32) {
     unsafe {
@@ -638,6 +510,59 @@ pub fn primary_monitor_rect() -> (i32, i32, i32, i32) {
     (0, 0, 1920, 1080)
 }
 
+/// A connected screen in physical pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    /// Device name, which stays the same while the screen is connected.
+    pub name: String,
+    /// `(left, top, width, height)`.
+    pub rect: (i32, i32, i32, i32),
+    pub scale: f32,
+}
+
+/// Every connected screen, the primary one first.
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn each(mon: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> windows_core::BOOL {
+        let out = unsafe { &mut *(out.0 as *mut Vec<(bool, Screen)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(mon, &mut info.monitorInfo) }.as_bool() {
+            let r = info.monitorInfo.rcMonitor;
+            let (mut dx, mut dy) = (96, 96);
+            let _ = unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+            let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+            const PRIMARY: u32 = 1;
+            out.push((
+                info.monitorInfo.dwFlags & PRIMARY != 0,
+                Screen {
+                    name: String::from_utf16_lossy(&info.szDevice[..len]),
+                    rect: (r.left, r.top, r.right - r.left, r.bottom - r.top),
+                    scale: dx.max(48) as f32 / 96.0,
+                },
+            ));
+        }
+        true.into()
+    }
+    let mut found: Vec<(bool, Screen)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut found as *mut _ as isize));
+    }
+    found.sort_by_key(|(primary, _)| !primary);
+    if found.is_empty() {
+        found.push((true, Screen { name: String::new(), rect: primary_monitor_rect(), scale: 1.0 }));
+    }
+    found.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Moves the island window without changing its size or order.
+pub fn move_window(hwnd: isize, x: i32, y: i32) {
+    if hwnd != 0 {
+        unsafe {
+            let _ = SetWindowPos(hwnd_of(hwnd), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+}
+
 /// Returns DPI scale factor (e.g. 1.0, 1.25, 1.5, 2.0) for the given window.
 pub fn dpi_scale(hwnd: isize) -> f32 {
     if hwnd == 0 {
@@ -645,17 +570,4 @@ pub fn dpi_scale(hwnd: isize) -> f32 {
     }
     let dpi = unsafe { GetDpiForWindow(hwnd_of(hwnd)) };
     if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn island_ex_style_sets_tool_and_noactivate_and_clears_appwindow() {
-        let styled = island_ex_style(WS_EX_APPWINDOW.0);
-        assert_ne!(styled & WS_EX_TOOLWINDOW.0, 0);
-        assert_ne!(styled & WS_EX_NOACTIVATE.0, 0);
-        assert_eq!(styled & WS_EX_APPWINDOW.0, 0);
-    }
 }

@@ -291,6 +291,12 @@ float4 PSUi(PSIn i) : SV_Target
             out_c = float4(premul, outA);
         }
     }
+    else if (mode > 8.5)
+    {
+        // Mode 9: flat AA rounded box
+        float a = saturate(0.5 - sdRoundBox(i.uv, i.ext.xy, i.ext.z)) * i.col.a;
+        out_c = float4(i.col.rgb * a, a);
+    }
     else
     {
         // Mode 8: Volumetric Cylindrical Liquid Energy Tube (aux.x < 0.5) & Luminous Arc (aux.x >= 0.5)

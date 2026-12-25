@@ -1,9 +1,9 @@
 //! Local persistent stores: Clipboard History, Scratchpad Notes, Notification Inbox, and File Shelf.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -38,7 +38,7 @@ pub struct ClipItem {
     pub text: String,
     pub files: Vec<String>,
     pub pinned: bool,
-    pub copied_at: DateTime<Utc>,
+    pub copied_at: Timestamp,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,7 +70,7 @@ impl ClipboardStore {
         let id = hash_str(trimmed);
         if let Some(pos) = self.items.iter().position(|i| i.id == id) {
             let mut item = self.items.remove(pos);
-            item.copied_at = Utc::now();
+            item.copied_at = Timestamp::now();
             self.items.insert(0, item);
         } else {
             self.items.insert(
@@ -81,7 +81,7 @@ impl ClipboardStore {
                     text,
                     files: Vec::new(),
                     pinned: false,
-                    copied_at: Utc::now(),
+                    copied_at: Timestamp::now(),
                 },
             );
         }
@@ -117,7 +117,7 @@ impl ClipboardStore {
                 text: label,
                 files,
                 pinned: preserved_pin,
-                copied_at: Utc::now(),
+                copied_at: Timestamp::now(),
             },
         );
         self.trim_and_save();
@@ -136,8 +136,9 @@ impl ClipboardStore {
         let _ = atomic_write(&self.path, &self.items);
     }
 
+    /// Removes everything except pinned clips.
     pub fn clear(&mut self) {
-        self.items.clear();
+        self.items.retain(|i| i.pinned);
         let _ = atomic_write(&self.path, &self.items);
     }
 
@@ -172,8 +173,8 @@ pub struct NoteItem {
     pub id: String,
     pub body: String,
     pub pinned: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -193,8 +194,8 @@ impl NotesStore {
     }
 
     pub fn add(&mut self, body: String) -> String {
-        let now = Utc::now();
-        let id = hash_str(&format!("{}-{}", now.timestamp_nanos_opt().unwrap_or(0), body));
+        let now = Timestamp::now();
+        let id = hash_str(&format!("{}-{}", now.as_nanosecond(), body));
         self.items.insert(
             0,
             NoteItem {
@@ -207,14 +208,6 @@ impl NotesStore {
         );
         let _ = atomic_write(&self.path, &self.items);
         id
-    }
-
-    pub fn update(&mut self, id: &str, body: String) {
-        if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
-            n.body = body;
-            n.updated_at = Utc::now();
-            let _ = atomic_write(&self.path, &self.items);
-        }
     }
 
     pub fn toggle_pin(&mut self, id: &str) {
@@ -242,9 +235,17 @@ impl NotesStore {
 pub struct NotificationItem {
     pub id: u64,
     pub app_name: String,
+    /// The sender as Windows knows it; empty when unknown.
+    #[serde(default)]
+    pub app_id: String,
+    /// The address a click goes to, or else what the app wants to be told about the click.
+    #[serde(default)]
+    pub link: String,
+    #[serde(default)]
+    pub args: String,
     pub title: String,
     pub body: String,
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     pub read: bool,
 }
 
@@ -289,7 +290,15 @@ impl InboxStore {
     }
 
     pub fn upsert(&mut self, item: NotificationItem) -> bool {
-        if self.dismissed_ids.contains(&item.id) || self.items.iter().any(|n| n.id == item.id) {
+        if self.dismissed_ids.contains(&item.id) {
+            return false;
+        }
+        if let Some(old) = self.items.iter_mut().find(|n| n.id == item.id) {
+            // Saved before its sender was known
+            if old.app_id.is_empty() && !item.app_id.is_empty() {
+                *old = NotificationItem { received_at: old.received_at, read: old.read, ..item };
+                let _ = atomic_write(&self.path, &self.items);
+            }
             return false;
         }
         self.items.insert(0, item);
@@ -335,14 +344,6 @@ impl InboxStore {
     pub fn unread_count(&self) -> usize {
         self.items.iter().filter(|n| !n.read).count()
     }
-
-    pub fn grouped_by_app(&self) -> BTreeMap<String, Vec<&NotificationItem>> {
-        let mut map: BTreeMap<String, Vec<&NotificationItem>> = BTreeMap::new();
-        for n in &self.items {
-            map.entry(n.app_name.clone()).or_default().push(n);
-        }
-        map
-    }
 }
 
 // --------------------------------------------------------------------------- File Shelf
@@ -353,7 +354,7 @@ pub struct ShelfItem {
     pub name: String,
     pub size_bytes: u64,
     pub is_dir: bool,
-    pub added_at: DateTime<Utc>,
+    pub added_at: Timestamp,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -390,7 +391,7 @@ impl ShelfStore {
                     name,
                     size_bytes: meta.as_ref().map_or(0, |m| m.len()),
                     is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
-                    added_at: Utc::now(),
+                    added_at: Timestamp::now(),
                 },
             );
             added += 1;
@@ -412,7 +413,16 @@ impl ShelfStore {
     }
 
     /// Zips all files and directories currently on the shelf into `dest_zip` (streaming, deduplicated).
+    /// Leaves no file behind when nothing was packed or an item could not be read.
     pub fn quick_zip(&self, dest_zip: &Path) -> anyhow::Result<usize> {
+        let packed = self.write_zip(dest_zip);
+        if !matches!(packed, Ok(n) if n > 0) {
+            let _ = std::fs::remove_file(dest_zip);
+        }
+        packed
+    }
+
+    fn write_zip(&self, dest_zip: &Path) -> anyhow::Result<usize> {
         let file = std::fs::File::create(dest_zip)?;
         let mut writer = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default()
@@ -432,9 +442,6 @@ impl ShelfStore {
             }
         }
         writer.finish()?;
-        if count == 0 {
-            let _ = std::fs::remove_file(dest_zip);
-        }
         Ok(count)
     }
 }
@@ -502,20 +509,6 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Formats a timestamp as a concise relative age ("just now", "3m", "2h", "4d").
-pub fn relative_age(ts: DateTime<Utc>) -> String {
-    let secs = (Utc::now() - ts).num_seconds().max(0);
-    if secs < 45 {
-        "now".into()
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else if secs < 86_400 {
-        format!("{}h", secs / 3600)
-    } else {
-        format!("{}d", secs / 86_400)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,17 +548,19 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_clear_persists() {
+    fn clipboard_clear_keeps_pinned_and_persists() {
         let tmp = std::env::temp_dir().join(format!("hi-clip-clear-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let mut store = ClipboardStore::load(&tmp, 20);
         assert!(store.push_text("one".into()));
         assert!(store.push_text("two".into()));
+        let pinned = store.items[1].id.clone();
+        store.toggle_pin(&pinned);
         store.clear();
-        assert!(store.items.is_empty());
 
         let reloaded = ClipboardStore::load(&tmp, 20);
-        assert!(reloaded.items.is_empty());
+        assert_eq!(reloaded.items.len(), 1);
+        assert_eq!(reloaded.items[0].text, "one");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -576,13 +571,20 @@ mod tests {
         let item = NotificationItem {
             id: 42,
             app_name: "TestApp".into(),
+            app_id: String::new(),
+            link: String::new(),
+            args: String::new(),
             title: "Hello".into(),
             body: "Body".into(),
-            received_at: Utc::now(),
+            received_at: Timestamp::now(),
             read: false,
         };
         let mut inbox = InboxStore::load(&tmp, 20);
         assert!(inbox.upsert(item.clone()));
+        inbox.mark_read(42);
+        // Its sender can become known later, without making it new again
+        assert!(!inbox.upsert(NotificationItem { app_id: "Test.App".into(), ..item.clone() }));
+        assert_eq!((inbox.items[0].app_id.as_str(), inbox.items[0].read), ("Test.App", true));
         inbox.dismiss(42);
         assert!(inbox.items.is_empty());
         assert!(!inbox.upsert(item.clone()));

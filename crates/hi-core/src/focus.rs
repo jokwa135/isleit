@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Local, Utc};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{AmbientNoise, Settings};
@@ -18,7 +19,7 @@ pub enum FocusPhase {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FocusJournalEntry {
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub duration_secs: u32,
     pub phase: FocusPhase,
     pub completed: bool,
@@ -40,7 +41,7 @@ pub struct FocusEngine {
     pub noise_volume: f32,
     pub dim_screen: bool,
     pub journal: Vec<FocusJournalEntry>,
-    started_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
 }
 
 impl FocusEngine {
@@ -92,7 +93,7 @@ impl FocusEngine {
             self.phase = FocusPhase::Work;
             self.remaining_secs = self.work_secs;
             self.total_secs = self.work_secs;
-            self.started_at = Some(Utc::now());
+            self.started_at = Some(Timestamp::now());
             self.running = true;
             self.zen_active = true;
         } else {
@@ -123,7 +124,7 @@ impl FocusEngine {
         let finished = self.phase;
         if finished == FocusPhase::Work {
             self.journal.push(FocusJournalEntry {
-                started_at: self.started_at.unwrap_or_else(Utc::now),
+                started_at: self.started_at.unwrap_or_else(Timestamp::now),
                 duration_secs: self.total_secs,
                 phase: finished,
                 completed: true,
@@ -160,14 +161,14 @@ impl FocusEngine {
                 self.phase = FocusPhase::Work;
                 self.total_secs = self.work_secs;
                 self.remaining_secs = self.work_secs;
-                self.started_at = Some(Utc::now());
+                self.started_at = Some(Timestamp::now());
             }
             FocusPhase::LongBreak | FocusPhase::Idle => {
                 self.session_index = 1;
                 self.phase = FocusPhase::Work;
                 self.total_secs = self.work_secs;
                 self.remaining_secs = self.work_secs;
-                self.started_at = Some(Utc::now());
+                self.started_at = Some(Timestamp::now());
             }
         }
     }
@@ -186,13 +187,13 @@ impl FocusEngine {
     }
 
     pub fn completed_today(&self) -> usize {
-        let today = Local::now().date_naive();
+        let today = ZonedDateTime::now().date();
         self.journal
             .iter()
             .filter(|e| {
                 e.completed
                     && e.phase == FocusPhase::Work
-                    && e.started_at.with_timezone(&Local).date_naive() == today
+                    && e.started_at.to_zoned_datetime(TimeZone::system()).date() == today
             })
             .count()
     }

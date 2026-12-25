@@ -1,6 +1,6 @@
 #define MyAppName "ISLEit"
 #ifndef MyAppVersion
-#define MyAppVersion "0.2.4"
+#error Build with installer\build-win-dist.ps1, which passes MyAppVersion
 #endif
 #define MyAppPublisher "jokwa135"
 #define MyAppURL "https://github.com/jokwa135/isleit"

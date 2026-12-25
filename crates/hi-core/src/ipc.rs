@@ -10,49 +10,36 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::agents::{AgentEventPayload, LiveActivity};
-use crate::settings::{IslandShape, NavStyle, PluginEntry};
+use crate::activity::LiveActivity;
+use crate::dock::Spot;
+use crate::settings::{IslandShape, NavStyle, PluginEntry, Theme, VolumeStyle};
 
 /// Live dynamic dashboard card pushed by any external add-on or plugin (e.g. CLACKit, HyperDownload).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct LivePluginCard {
     pub id: String,
     pub title: String,
-    #[serde(default)]
     pub value: String,
-    #[serde(default)]
     pub sub: String,
-    #[serde(default)]
     pub badge: Option<String>,
-    #[serde(default)]
     pub progress: Option<f32>,
-    #[serde(default)]
     pub accent: Option<String>,
-    #[serde(default)]
     pub pulse: bool,
-    #[serde(default)]
     pub command: String,
 }
 
 /// Ephemeral Dynamic Island live alert banner (auto-dismisses after `duration_ms`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct LiveToast {
     pub title: String,
-    #[serde(default)]
     pub value: String,
-    #[serde(default)]
     pub accent: Option<String>,
-    #[serde(default = "default_toast_ms")]
     pub duration_ms: u32,
-}
-
-fn default_toast_ms() -> u32 {
-    2400
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +55,12 @@ pub enum IpcCommand {
     SetWidget(String),
     SetShape(IslandShape),
     SetNavStyle(NavStyle),
+    SetTheme(Theme),
+    SetVolumeStyle(VolumeStyle),
+    /// Sends the island to a spot on its screen.
+    Move(Spot),
+    /// Plays a link or a video file in the Screen section.
+    Watch(String),
     SetClock12h(bool),
     SetOpacity(f32),
     ShelfAdd(Vec<PathBuf>),
@@ -84,7 +77,6 @@ pub enum IpcCommand {
         saturation: Option<f32>,
         dark: Option<bool>,
     },
-    AgentEvent(AgentEventPayload),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,7 +87,7 @@ pub struct RpcInfo {
 }
 
 fn generate_token() -> String {
-    let now = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let now = Timestamp::now().as_nanosecond();
     let pid = std::process::id();
     let r1 = RandomState::new().build_hasher().finish();
     let r2 = RandomState::new().build_hasher().finish();
@@ -290,6 +282,26 @@ where
             on_cmd(IpcCommand::SetShape(shape));
             Ok(json!({"ok": true}))
         }
+        "isleit.setTheme" => {
+            let name = params.get("theme").and_then(Value::as_str).ok_or("missing theme")?;
+            on_cmd(IpcCommand::SetTheme(Theme::from_name(name).ok_or("unknown theme")?));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.setVolumeStyle" => {
+            let name = params.get("style").and_then(Value::as_str).ok_or("missing style")?;
+            on_cmd(IpcCommand::SetVolumeStyle(VolumeStyle::from_name(name).ok_or("unknown style")?));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.move" => {
+            let name = params.get("spot").and_then(Value::as_str).ok_or("missing spot")?;
+            on_cmd(IpcCommand::Move(Spot::from_name(name).ok_or("unknown spot")?));
+            Ok(json!({"ok": true}))
+        }
+        "isleit.watch" => {
+            let what = params.get("url").and_then(Value::as_str).ok_or("missing url")?;
+            on_cmd(IpcCommand::Watch(what.to_string()));
+            Ok(json!({"ok": true}))
+        }
         "isleit.setNavStyle" => {
             let name = params
                 .get("style")
@@ -440,13 +452,9 @@ where
         "isleit.activityUpdate" => {
             let act = LiveActivity {
                 id: params.get("id").and_then(Value::as_str).unwrap_or("op").into(),
-                kind: params.get("kind").and_then(Value::as_str).unwrap_or("copy").into(),
                 label: params.get("label").and_then(Value::as_str).unwrap_or("Working").into(),
                 progress: (params.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32).clamp(0.0, 1.0),
-                speed_bps: params.get("speed_bps").and_then(Value::as_u64).unwrap_or(0),
-                eta_secs: params.get("eta_secs").and_then(Value::as_u64),
-                paused: params.get("paused").and_then(Value::as_bool).unwrap_or(false),
-                updated_at: Utc::now(),
+                updated_at: Timestamp::now(),
             };
             on_cmd(IpcCommand::ActivityUpdate(act));
             Ok(json!({"ok": true}))
@@ -464,14 +472,6 @@ where
                 saturation: params.get("saturation").and_then(Value::as_f64).map(|v| v as f32),
                 dark: params.get("dark").and_then(Value::as_bool),
             });
-            Ok(json!({"ok": true}))
-        }
-        "isleit.agentEvent" => {
-            let ev: AgentEventPayload = serde_json::from_value(
-                params.get("event").cloned().unwrap_or_else(|| params.clone()),
-            )
-            .map_err(|e| e.to_string())?;
-            on_cmd(IpcCommand::AgentEvent(ev));
             Ok(json!({"ok": true}))
         }
         _ => Err(format!("unknown method: {method}")),

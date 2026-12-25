@@ -1,5 +1,4 @@
 param(
-    [string]$Version = '0.2.3',
     [switch]$Autostart,
     [switch]$Uninstall
 )
@@ -52,8 +51,11 @@ if ($Autostart) {
 
 # Sync Rustyfiles add-on slot if Rustyfiles is installed
 $RfAddonsRoot = Join-Path $env:LOCALAPPDATA 'rustyfiles-addons'
-$RfAddon = Join-Path $RfAddonsRoot "isleit\$Version"
 if (Test-Path $RfAddonsRoot) {
+    # Prints "ISLEit <version>"
+    $Version = ((& $ExeSrc --version | Out-String).Trim() -split ' ')[-1]
+    if ($Version -notmatch '^\d+\.\d+\.\d+') { throw "Could not read the version of $ExeSrc." }
+    $RfAddon = Join-Path $RfAddonsRoot "isleit\$Version"
     New-Item -ItemType Directory -Force -Path $RfAddon | Out-Null
     Copy-Item -Force $ExeSrc (Join-Path $RfAddon 'isleit.exe')
 }

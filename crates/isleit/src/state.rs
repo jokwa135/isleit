@@ -1,11 +1,10 @@
 //! Shared runtime state connecting background pollers, IPC, plugins, and the native D3D11 + DirectWrite island.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use hi_core::agents::ActivityHub;
+use hi_core::activity::ActivityHub;
 use hi_core::focus::FocusEngine;
 use hi_core::ipc::{IpcCommand, LivePluginCard, LiveToast};
 use hi_core::physics::{IslandMotion, IslandPose};
@@ -15,7 +14,9 @@ use hi_win::audio::{AudioSnapshot, ZenNoiseSynth};
 use hi_win::battray::BatteryDeviceInfo;
 use hi_win::media::MediaSnapshot;
 use hi_win::privacy::PrivacyStatus;
-use hi_win::system::{ForegroundInfo, SystemPulse, ZenDimOverlay};
+use hi_win::system::{SystemPulse, ZenDimOverlay};
+
+use crate::tandem::Assist;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WidgetTab {
@@ -30,12 +31,16 @@ pub enum WidgetTab {
     Inbox,
     Plugins,
     Clock,
+    Tandem,
+    Screen,
 }
 
 impl WidgetTab {
     pub const ALL: &'static [WidgetTab] = &[
         Self::Live,
+        Self::Tandem,
         Self::Media,
+        Self::Screen,
         Self::Battery,
         Self::Focus,
         Self::Mixer,
@@ -60,6 +65,8 @@ impl WidgetTab {
             Self::Inbox => "inbox",
             Self::Plugins => "plugins",
             Self::Clock => "clock",
+            Self::Tandem => "tandem",
+            Self::Screen => "screen",
         }
     }
 
@@ -76,6 +83,8 @@ impl WidgetTab {
             Self::Inbox => "Inbox",
             Self::Plugins => "Add-ons",
             Self::Clock => "Clock",
+            Self::Tandem => "Tandem",
+            Self::Screen => "Screen",
         }
     }
 
@@ -92,6 +101,8 @@ impl WidgetTab {
             "inbox" | "notifications" => Some(Self::Inbox),
             "plugins" | "addons" | "agents" => Some(Self::Plugins),
             "clock" | "pulse" => Some(Self::Clock),
+            "tandem" | "assistant" => Some(Self::Tandem),
+            "screen" | "video" => Some(Self::Screen),
             _ => None,
         }
     }
@@ -103,15 +114,36 @@ pub enum BgUpdate {
     AudioPeak(f32),
     Privacy(PrivacyStatus),
     Pulse(SystemPulse),
-    Foreground(ForegroundInfo),
+    ForegroundFullscreen(bool),
     ClipboardText(String),
     ClipboardFiles(Vec<String>),
     Notifications(Vec<hi_core::stores::NotificationItem>),
+    /// Finished Shelf zip, or `None` when it failed.
+    ShelfZipped(Option<PathBuf>),
     BatTray(Vec<BatteryDeviceInfo>),
     PluginCards(Vec<LivePluginCard>),
     PluginsReloaded(Vec<hi_core::settings::PluginEntry>),
     Ipc(IpcCommand),
     Tray(hi_win::tray::TrayAction),
+    Assist(crate::tandem::Update),
+    Wallpaper([f32; 3]),
+    /// Finished one-off job, with what to say about it.
+    Done(&'static str),
+    /// A video picked in the file dialog.
+    Watch(String),
+}
+
+/// The live picture in the Screen section.
+#[derive(Default)]
+pub struct ScreenState {
+    pub windows: Vec<hi_win::windows::OpenWindow>,
+    pub source: Option<crate::screen::Source>,
+    /// The home shows open windows in place of the apps.
+    pub show_windows: bool,
+    /// Where the open page is now.
+    pub address: Option<String>,
+    /// Width over height.
+    pub aspect: f32,
 }
 
 pub struct IslandRuntime {
@@ -129,21 +161,30 @@ pub struct IslandRuntime {
     pub audio: AudioSnapshot,
     pub privacy: PrivacyStatus,
     pub pulse: SystemPulse,
-    pub foreground: ForegroundInfo,
-    pub hub: Arc<ActivityHub>,
+    pub hub: ActivityHub,
     pub battery_devices: Vec<BatteryDeviceInfo>,
     pub live_cards: Vec<LivePluginCard>,
     pub active_toast: Option<(LiveToast, Instant)>,
     pub active_toast_tab: Option<WidgetTab>,
+    /// The notification in the popup, when its tab is the inbox.
+    pub toast_note: u64,
     pub notifications_seeded: bool,
     pub zen_synth: ZenNoiseSynth,
     pub zen_dim: ZenDimOverlay,
+    pub assist: Assist,
+    pub screen: ScreenState,
+    pub drop: Option<crate::pages::Drop>,
+    /// Set when a move, resize or section change has to be saved.
+    pub place_changed: bool,
+    pub spot_tabs_changed: bool,
+    /// The windows must be placed again.
+    pub relayout: bool,
     pub bg_rx: Receiver<BgUpdate>,
     pub bg_tx: Sender<BgUpdate>,
 }
 
 impl IslandRuntime {
-    pub fn new(data_dir: PathBuf, hub: Arc<ActivityHub>) -> Self {
+    pub fn new(data_dir: PathBuf) -> Self {
         let settings = Settings::load_with_system_dark(
             &data_dir,
             hi_win::system::system_prefers_dark(),
@@ -171,15 +212,21 @@ impl IslandRuntime {
             audio: AudioSnapshot::default(),
             privacy: PrivacyStatus::default(),
             pulse: SystemPulse::default(),
-            foreground: ForegroundInfo::default(),
-            hub,
+            hub: ActivityHub::default(),
             battery_devices: Vec::new(),
             live_cards: Vec::new(),
             active_toast: None,
             active_toast_tab: None,
+            toast_note: 0,
             notifications_seeded: false,
             zen_synth: ZenNoiseSynth::new(),
             zen_dim: ZenDimOverlay::default(),
+            assist: Assist::default(),
+            screen: ScreenState::default(),
+            drop: None,
+            place_changed: false,
+            spot_tabs_changed: false,
+            relayout: false,
             bg_rx,
             bg_tx,
         }
@@ -187,12 +234,14 @@ impl IslandRuntime {
 
     pub fn enabled_tabs(&self) -> Vec<WidgetTab> {
         let has_addons = self.settings.plugins.iter().any(|p| p.enabled)
-            || !self.hub.activities().is_empty();
+            || !self.hub.is_empty();
         let mut tabs: Vec<WidgetTab> = WidgetTab::ALL
             .iter()
             .copied()
             .filter(|t| {
-                if *t == WidgetTab::Plugins {
+                if *t == WidgetTab::Tandem && !self.settings.tandem {
+                    false
+                } else if *t == WidgetTab::Plugins {
                     has_addons && self.settings.is_widget_enabled(t.key())
                 } else {
                     self.settings.is_widget_enabled(t.key())

@@ -65,6 +65,15 @@ Read `%LOCALAPPDATA%\ISLEit\rpc.json` (`{"port": ..., "token": "...", "pid": ...
 }
 ```
 
+### Place and Look
+
+| Method | Parameters |
+| :--- | :--- |
+| `isleit.move` | `spot`: `top`, `bottom`, `left`, `right`, `top_left`, `top_right`, `bottom_left` or `bottom_right` |
+| `isleit.setTheme` | `theme`: `solid`, `wallpaper`, `outline`, `paper`, `retro` or `glass` |
+| `isleit.setVolumeStyle` | `style`: `tube`, `wave`, `bars`, `pulse` or `ripple` |
+| `isleit.watch` | `url`: a web link or the path of a video file, played in the Screen section |
+
 ### Register Plugin (`isleit.registerPlugin`)
 ```json
 {
@@ -97,10 +106,12 @@ Drop a JSON file into `%LOCALAPPDATA%\ISLEit\plugins\<name>.json` (or ship `isle
 }
 ```
 
+A relative `command` in a shipped `isleit-plugin.json` is resolved against the folder holding the manifest.
+
 ---
 
 ## 4. Built-In Integrations
 
 - **BatTray (Rustyfiles Battery Add-on)**: Reads `%APPDATA%\BatTray\status.json` when fresh (modified within 600s), otherwise invokes `battray.exe --probe --json` hidden and joins sparkline samples from `%APPDATA%\BatTray\history.ini`.
-- **Windows Notifications**: Automatically captures live OS toast notifications on standalone installs via read-only `wpndatabase.db` + `-wal` scanning (and WinRT `UserNotificationListener` when MSIX-packaged).
+- **Windows Notifications**: Automatically captures live OS toast notifications through WinRT `UserNotificationListener` when Windows allows it, otherwise via read-only `wpndatabase.db` + `-wal` scanning.
 - **Rustyfiles**: Auto-syncs active `theme.toml`, UI font, HyperGlass sliders, and cross-process snip reveal (`rustyfiles.glass.v1` / `Local\rustyfiles.glass.reveal.v1`).

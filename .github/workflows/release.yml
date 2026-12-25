@@ -38,7 +38,7 @@ jobs:
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $v = $tag.TrimStart('v')
-          if (-not $v -or $v -eq 'main') { $v = '0.2.3' }
+          if ($v -notmatch '^\d') { $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$v" >> $env:GITHUB_OUTPUT
       - name: Test workspace
