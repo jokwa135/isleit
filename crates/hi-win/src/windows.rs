@@ -5,6 +5,10 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
@@ -22,11 +26,13 @@ use windows::Win32::Graphics::Dwm::{
     DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, CombineRgn, CreatePolygonRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetStockObject, HBRUSH, HRGN, RGN_AND, RGN_DIFF, SetWindowRgn, WINDING};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GW_OWNER, GetClientRect, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_NULL, EnumWindows, GW_OWNER, GetClientRect, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
     GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW,
-    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
     WM_LBUTTONUP, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -89,6 +95,13 @@ pub fn on_this_desktop(pid: u32) -> bool {
 
 pub fn is_open(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
+}
+
+/// Width over height of what is inside a window.
+pub fn shape_of(h: isize) -> Option<f32> {
+    let mut r = RECT::default();
+    unsafe { GetClientRect(hwnd(h), &mut r) }.ok()?;
+    (r.right > 0 && r.bottom > 0).then(|| r.right as f32 / r.bottom as f32)
 }
 
 /// Brings a window to the front, restoring it if needed.
@@ -177,16 +190,187 @@ impl Frame {
     }
 }
 
-/// The live picture. It is owned by the island's window, so it always stays right above it.
+/// What is known about the picture that shows now.
+#[derive(Clone, Default)]
+pub struct Seen {
+    /// Counts what was opened, so nothing old is taken for the new picture.
+    turn: u32,
+    /// Width over height of what is shown, if it has a shape of its own.
+    pub aspect: Option<f32>,
+    pub title: Option<String>,
+    /// Where the page is now, after any links followed in it.
+    pub address: Option<String>,
+    pub loading: bool,
+    /// The player's full screen button was pressed.
+    pub full: bool,
+    /// The mirrored window was closed, or the page could not start.
+    pub gone: bool,
+}
+
+enum Order {
+    Window(u32, isize),
+    Page(u32, String, HSTRING),
+    Place(Option<Frame>),
+    Back,
+    Clear(u32),
+}
+
+/// The live picture. It runs on a thread of its own: a busy browser may take seconds to answer, and the island must
+/// not wait for it.
 pub struct ScreenHost {
+    hwnd: isize,
+    thread: u32,
+    orders: Sender<Order>,
+    seen: Arc<Mutex<Seen>>,
+    turn: u32,
+    placed: Option<Frame>,
+}
+
+impl ScreenHost {
+    pub fn new() -> Option<Self> {
+        let (orders, inbox) = unbounded();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (ready, started) = bounded(1);
+        let shared = seen.clone();
+        std::thread::Builder::new().name("hi-picture".into()).spawn(move || run(&inbox, &shared, &ready)).ok()?;
+        let (hwnd, thread) = started.recv_timeout(Duration::from_secs(5)).ok()??;
+        Some(Self { hwnd, thread, orders, seen, turn: 0, placed: None })
+    }
+
+    pub fn window(&self) -> isize {
+        self.hwnd
+    }
+
+    fn order(&self, o: Order) {
+        let _ = self.orders.send(o);
+        let _ = unsafe { PostThreadMessageW(self.thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+
+    fn next(&mut self) -> u32 {
+        self.placed = None;
+        self.turn += 1;
+        self.turn
+    }
+
+    /// Mirrors a window live.
+    pub fn show_window(&mut self, source: isize) {
+        let turn = self.next();
+        self.order(Order::Window(turn, source));
+    }
+
+    /// Opens a page or a local video. `data_dir` keeps its cache and sign-ins.
+    pub fn show_page(&mut self, url: &str, data_dir: &Path) {
+        let turn = self.next();
+        self.order(Order::Page(turn, url.to_string(), HSTRING::from(data_dir)));
+    }
+
+    /// What is known about the picture. One that was just opened is loading.
+    pub fn seen(&self) -> Seen {
+        match self.seen.lock() {
+            Ok(s) if s.turn == self.turn => s.clone(),
+            _ => Seen { loading: true, ..Seen::default() },
+        }
+    }
+
+    pub fn go_back(&self) {
+        self.order(Order::Back);
+    }
+
+    /// Puts the picture in its frame, or hides it.
+    pub fn place(&mut self, frame: Option<Frame>) {
+        if self.placed != frame {
+            self.placed.clone_from(&frame);
+            self.order(Order::Place(frame));
+        }
+    }
+
+    pub fn is_placed(&self) -> bool {
+        self.placed.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        let turn = self.next();
+        self.order(Order::Clear(turn));
+    }
+}
+
+/// The picture's thread. It ends when the island lets go of it.
+fn run(inbox: &Receiver<Order>, seen: &Mutex<Seen>, ready: &Sender<Option<(isize, u32)>>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Some(mut p) = Picture::new() else {
+            let _ = ready.send(None);
+            return;
+        };
+        let _ = ready.send(Some((p.hwnd, GetCurrentThreadId())));
+        let mut turn = 0;
+        loop {
+            // While it moves only the newest place counts
+            let mut place = None;
+            loop {
+                match inbox.try_recv() {
+                    Ok(Order::Place(f)) => place = Some(f),
+                    Ok(Order::Back) => p.go_back(),
+                    Ok(order) => {
+                        // It belongs to what was shown before
+                        place = None;
+                        match order {
+                            Order::Window(t, source) => {
+                                turn = t;
+                                p.show_window(source);
+                            }
+                            Order::Page(t, url, dir) => {
+                                turn = t;
+                                p.show_page(&url, &dir);
+                            }
+                            Order::Clear(t) => {
+                                turn = t;
+                                p.clear();
+                            }
+                            Order::Place(_) | Order::Back => {}
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            if let Some(f) = place {
+                p.place(f);
+            } else {
+                // A browser that just started still needs its size
+                p.fit();
+            }
+            let now = Seen {
+                turn,
+                aspect: p.aspect(),
+                title: p.title(),
+                address: p.address(),
+                loading: p.is_loading(),
+                full: p.is_full(),
+                gone: p.is_gone(),
+            };
+            if let Ok(mut s) = seen.lock() {
+                *s = now;
+            }
+            MsgWaitForMultipleObjects(None, false, if p.visible { 50 } else { 500 }, QS_ALLINPUT);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+/// The window with the picture, on its own thread.
+struct Picture {
     hwnd: isize,
     thumb: isize,
     source: isize,
     web: Option<Rc<RefCell<Web>>>,
-    /// Page and data folder, until the browser starts.
-    waiting: Option<(String, HSTRING)>,
     placed: Option<Frame>,
     visible: bool,
+    failed: bool,
 }
 
 thread_local! {
@@ -205,8 +389,8 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     DefWindowProcW(h, msg, wp, lp)
 }
 
-impl ScreenHost {
-    pub fn new(owner: isize) -> Option<Self> {
+impl Picture {
+    fn new() -> Option<Self> {
         unsafe {
             let inst = GetModuleHandleW(None).ok()?;
             let class = WNDCLASSW {
@@ -227,56 +411,32 @@ impl ScreenHost {
                 0,
                 16,
                 16,
-                Some(hwnd(owner)),
+                // No owner: that would tie the island's input to the browser's
+                None,
                 None,
                 Some(inst.into()),
                 None,
             )
             .ok()?;
-            Some(Self { hwnd: h.0 as isize, thumb: 0, source: 0, web: None, waiting: None, placed: None, visible: false })
+            Some(Self { hwnd: h.0 as isize, thumb: 0, source: 0, web: None, placed: None, visible: false, failed: false })
         }
     }
 
-    pub fn window(&self) -> isize {
-        self.hwnd
-    }
-
-    /// Puts the picture back above the island, which raises itself now and then.
-    pub fn raise(&self) {
-        if self.visible {
-            unsafe {
-                let _ = SetWindowPos(hwnd(self.hwnd), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
-            }
-        }
-    }
-
-    /// Mirrors a window live. Returns false when Windows cannot show it.
-    pub fn show_window(&mut self, source: isize) -> bool {
+    fn show_window(&mut self, source: isize) {
         self.clear();
+        self.source = source;
+        CLICKED.with(|c| *c.borrow_mut() = source);
         match unsafe { DwmRegisterThumbnail(hwnd(self.hwnd), hwnd(source)) } {
-            Ok(t) => {
-                self.thumb = t;
-                self.source = source;
-                CLICKED.with(|c| *c.borrow_mut() = source);
-                true
-            }
-            Err(_) => false,
+            Ok(t) => self.thumb = t,
+            Err(_) => self.failed = true,
         }
     }
 
-    /// Gets ready for a page or a local video, which opens with `start`. `data_dir` keeps its cache and sign-ins.
-    pub fn show_page(&mut self, url: &str, data_dir: &Path) -> bool {
+    fn show_page(&mut self, url: &str, dir: &HSTRING) {
         self.clear();
         let web = Rc::new(RefCell::new(Web { is_file: url.starts_with("file:"), ..Web::default() }));
-        self.web = Some(web);
-        self.waiting = Some((url.to_string(), HSTRING::from(data_dir)));
-        true
-    }
-
-    /// Starts the browser for the page asked for last.
-    pub fn start(&mut self) {
-        let (Some((url, dir)), Some(web)) = (self.waiting.take(), self.web.clone()) else { return };
-        let host = self.hwnd;
+        self.web = Some(web.clone());
+        let (host, url) = (self.hwnd, url.to_string());
         let options = CoreWebView2EnvironmentOptions::default();
         unsafe { options.set_additional_browser_arguments("--autoplay-policy=no-user-gesture-required".into()) };
         let options: ICoreWebView2EnvironmentOptions = options.into();
@@ -284,7 +444,7 @@ impl ScreenHost {
         let started = unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
-                &dir,
+                dir,
                 &options,
                 &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |_, env| {
                     let Some(env) = env else {
@@ -312,8 +472,7 @@ impl ScreenHost {
         }
     }
 
-    /// Width over height of what is shown, if it has a shape of its own.
-    pub fn aspect(&self) -> Option<f32> {
+    fn aspect(&self) -> Option<f32> {
         if self.thumb == 0 {
             return self.web.as_ref().map(|w| w.borrow().aspect.unwrap_or(16.0 / 9.0));
         }
@@ -321,29 +480,32 @@ impl ScreenHost {
         (size.cx > 0 && size.cy > 0).then(|| size.cx as f32 / size.cy as f32)
     }
 
-    pub fn title(&self) -> Option<String> {
+    fn title(&self) -> Option<String> {
         let web = self.web.as_ref()?.borrow();
         (!web.title.is_empty()).then(|| web.title.clone())
     }
 
-    pub fn is_loading(&self) -> bool {
-        self.web.as_ref().is_some_and(|w| w.borrow().title.is_empty())
+    fn is_player(&self) -> bool {
+        self.address().is_some_and(|a| a.contains("youtube.com/watch"))
     }
 
-    /// The player's full screen button was pressed.
-    pub fn is_full(&self) -> bool {
+    fn is_loading(&self) -> bool {
+        // A video counts as there once its shape is known
+        self.web.as_ref().is_some_and(|w| w.borrow().aspect.is_none() && (w.borrow().title.is_empty() || self.is_player()))
+    }
+
+    fn is_full(&self) -> bool {
         self.web.as_ref().is_some_and(|w| w.borrow().full)
     }
 
-    /// Where the page is now, after any links followed in it.
-    pub fn address(&self) -> Option<String> {
+    fn address(&self) -> Option<String> {
         let page = self.web.as_ref()?.borrow().page.clone()?;
         let mut s = PWSTR::null();
         unsafe { page.Source(&mut s) }.ok()?;
         Some(webview2_com::take_pwstr(s)).filter(|s| s.starts_with("http"))
     }
 
-    pub fn go_back(&self) {
+    fn go_back(&self) {
         // Taken out first: moving calls back into the page's handlers
         let page = self.web.as_ref().and_then(|w| w.borrow().page.clone());
         if let Some(p) = page {
@@ -351,13 +513,11 @@ impl ScreenHost {
         }
     }
 
-    /// The mirrored window was closed, or the page could not start.
-    pub fn is_gone(&self) -> bool {
-        (self.thumb != 0 && !is_open(self.source)) || self.web.as_ref().is_some_and(|w| w.borrow().failed)
+    fn is_gone(&self) -> bool {
+        self.failed || (self.thumb != 0 && !is_open(self.source)) || self.web.as_ref().is_some_and(|w| w.borrow().failed)
     }
 
-    /// Puts the picture in its frame, or hides it.
-    pub fn place(&mut self, frame: Option<Frame>) {
+    fn place(&mut self, frame: Option<Frame>) {
         unsafe {
             let Some(frame) = frame.filter(|_| self.thumb != 0 || self.web.is_some()) else {
                 if std::mem::take(&mut self.visible) {
@@ -414,50 +574,60 @@ impl ScreenHost {
                 };
                 let _ = DwmUpdateThumbnailProperties(self.thumb, &props);
             }
-            if let Some(web) = &self.web {
-                // A video player gets a small page, so its buttons stay large enough to use
-                let wide = if self.address().is_some_and(|a| a.contains("youtube.com/watch")) { 640.0 } else { 1000.0 };
-                let mut web = web.borrow_mut();
-                let zoom = if web.is_file { 1.0 } else { (w as f64 / wide).clamp(0.25, 1.0) };
-                if (web.size != (w, h) || web.zoom != zoom)
-                    && let Some(c) = web.controller.clone()
-                {
-                    web.size = (w, h);
-                    web.zoom = zoom;
-                    let _ = c.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
-                    let _ = c.SetZoomFactor(zoom);
-                }
-            }
+            self.fit();
             if !std::mem::replace(&mut self.visible, true) {
                 let _ = ShowWindow(hwnd(self.hwnd), SW_SHOWNOACTIVATE);
-                self.raise();
+                let _ = SetWindowPos(hwnd(self.hwnd), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             }
         }
     }
 
-    pub fn clear(&mut self) {
+    /// Gives the page the size of its frame.
+    fn fit(&mut self) {
+        let (Some(web), Some((_, _, w, h))) = (&self.web, self.placed.as_ref().map(|p| p.at)) else { return };
+        unsafe {
+            // A video player gets a small page, so its buttons stay large enough to use
+            let wide = if self.is_player() { 640.0 } else { 1000.0 };
+            // Not borrowed while the browser is called, because it may answer through the page's handlers
+            let (zoom, changed) = {
+                let mut web = web.borrow_mut();
+                let zoom = if web.is_file { 1.0 } else { (w as f64 / wide).clamp(0.25, 1.0) };
+                let changed = web.controller.clone().filter(|_| web.size != (w, h) || web.zoom != zoom);
+                if changed.is_some() {
+                    (web.size, web.zoom) = ((w, h), zoom);
+                }
+                (zoom, changed)
+            };
+            if let Some(c) = changed {
+                let _ = c.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
+                let _ = c.SetZoomFactor(zoom);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
         unsafe {
             if self.thumb != 0 {
                 let _ = DwmUnregisterThumbnail(self.thumb);
             }
             if let Some(web) = self.web.take() {
-                let mut web = web.borrow_mut();
-                web.dropped = true;
-                if let Some(c) = web.controller.take() {
+                web.borrow_mut().dropped = true;
+                let controller = web.borrow_mut().controller.take();
+                if let Some(c) = controller {
                     let _ = c.Close();
                 }
             }
         }
         self.thumb = 0;
         self.source = 0;
-        self.waiting = None;
+        self.failed = false;
         CLICKED.with(|c| *c.borrow_mut() = 0);
         self.placed = None;
         self.place(None);
     }
 }
 
-impl Drop for ScreenHost {
+impl Drop for Picture {
     fn drop(&mut self) {
         self.clear();
         unsafe {
@@ -466,20 +636,23 @@ impl Drop for ScreenHost {
     }
 }
 
-/// A video file, and the player on a YouTube page, fill the picture.
+/// A video file, and the player on a YouTube page, fill the picture. Both are a trace see-through: the browser puts a
+/// solid video on a layer of its own, whose first frames it draws small in the corner.
 const PLAYER_ONLY: &str = r#"
 const whole = () => location.protocol === 'file:' || /(^|\.)youtube\.com$/.test(location.hostname) && location.pathname === '/watch';
+let told;
 const tell = e => {
   const v = e.target;
-  if (top === window && v?.videoWidth && whole()) chrome.webview.postMessage(String(v.videoWidth / v.videoHeight));
+  const shape = v?.videoWidth / v?.videoHeight;
+  if (top === window && shape && shape !== told && whole()) chrome.webview.postMessage(String(told = shape));
 };
 for (const e of ['loadedmetadata', 'resize', 'playing']) document.addEventListener(e, tell, true);
 // Back on a page of YouTube that is not a player
-addEventListener('yt-navigate-finish', () => { if (!whole()) chrome.webview.postMessage('0'); }, true);
+addEventListener('yt-navigate-finish', () => { if (!whole()) chrome.webview.postMessage(String(told = 0)); }, true);
 if (location.protocol === 'file:') {
   addEventListener('DOMContentLoaded', () => {
     const v = document.querySelector('video');
-    if (v) { v.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;object-fit:contain;background:#000'; v.loop = true; }
+    if (v) { v.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;object-fit:contain;background:#000;opacity:.999'; v.loop = true; }
   });
 } else if (/(^|\.)youtube\.com$/.test(location.hostname)) {
   const s = document.createElement('style');
@@ -487,15 +660,21 @@ if (location.protocol === 'file:') {
   s.textContent = `html[isleit-player] body{visibility:hidden!important;background:#000!important}
     html[isleit-player] :is(#movie_player,ytd-popup-container,ytd-consent-bump-v2-lightbox){visibility:visible!important}
     html[isleit-player] #masthead-container{display:none!important}
-    html[isleit-player] #movie_player{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;border-radius:0!important;background:#000}
+    html[isleit-player] #movie_player{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;border-radius:0!important;background:#000;opacity:.999!important}
     html[isleit-player] #movie_player :is(.html5-video-container,video){position:absolute!important;inset:0!important;width:100%!important;height:100%!important;border-radius:0!important;object-fit:contain!important}
     html{scrollbar-width:none}`;
   // Loading can drop the style, so it is put back
+  const watch = new MutationObserver(() => add());
+  let known;
   const add = () => {
     const page = document.documentElement;
-    if (!s.isConnected) page?.append(s);
-    page?.toggleAttribute('isleit-player', whole());
+    if (!page) return;
+    if (page !== known) watch.observe(known = page, { childList: true });
+    if (!s.isConnected) page.append(s);
+    page.toggleAttribute('isleit-player', whole());
   };
+  // From the very first element on
+  watch.observe(document, { childList: true });
   add();
   for (const e of ['DOMContentLoaded', 'load', 'yt-navigate-start', 'yt-navigate-finish', 'popstate']) addEventListener(e, add, true);
 }"#;

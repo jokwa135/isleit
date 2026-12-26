@@ -279,6 +279,15 @@ pub struct IslandUi {
     pub pill_rect: (f32, f32, f32, f32),
 }
 
+fn picture_aspect(rt: &IslandRuntime) -> f32 {
+    if rt.screen.aspect.is_finite() { rt.screen.aspect.clamp(0.4, 3.2) } else { 16.0 / 9.0 }
+}
+
+/// Width of a picture next to a 16:9 one that takes up as much room.
+fn picture_share(aspect: f32) -> f32 {
+    (aspect / (16.0 / 9.0)).sqrt()
+}
+
 impl IslandUi {
     pub fn new(place: Place) -> Self {
         let now = ZonedDateTime::now();
@@ -475,8 +484,8 @@ impl IslandUi {
 
     /// Size of the island while it is a screen: the picture's own shape.
     pub fn picture_size(&self, rt: &IslandRuntime) -> (f32, f32) {
-        let aspect = rt.screen.aspect.clamp(0.5, 3.2);
-        let w = rt.settings.screen_w.clamp(SCREEN_W.0, SCREEN_W.1).min(SCREEN_MAX_H * aspect);
+        let aspect = picture_aspect(rt);
+        let w = (rt.settings.screen_w * picture_share(aspect)).min(SCREEN_W.1).min(SCREEN_MAX_H * aspect);
         (w, w / aspect)
     }
 
@@ -925,8 +934,9 @@ impl IslandUi {
             }
             Grip::Down => s.side_len = (start + dy).clamp(MIN_LEN, MAX_SIDE),
             Grip::Panel(_) if rt.showing() => {
-                let aspect = rt.screen.aspect.clamp(0.5, 3.2);
-                rt.settings.screen_w = (start + (dx + dy * aspect) * 0.5).clamp(SCREEN_W.0, SCREEN_W.1.min(SCREEN_MAX_H * aspect));
+                let aspect = picture_aspect(rt);
+                let w = (start + (dx + dy * aspect) * 0.5).min(SCREEN_W.1).min(SCREEN_MAX_H * aspect);
+                rt.settings.screen_w = (w / picture_share(aspect)).clamp(SCREEN_W.0, SCREEN_W.1);
                 // The edge stays under the pointer
                 let (w, h) = self.picture_size(rt);
                 rt.motion.width.snap(w);
@@ -2721,6 +2731,29 @@ mod tests {
 
         ui.scroll_tabs(&rt, -100);
         assert_eq!(ui.tab_scroll_idx, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_picture_of_any_shape_can_be_resized() {
+        let tmp = std::env::temp_dir().join(format!("hi-ui-pic-{}", std::process::id()));
+        let mut rt = IslandRuntime::new(tmp.clone());
+        rt.pose = IslandPose::Expanded;
+        rt.screen.source = Some(crate::screen::Source::page("https://a.b".into()));
+        for spot in hi_core::dock::Spot::ALL {
+            rt.settings.spot = spot;
+            let ui = IslandUi::new(Place::new(&rt.settings, Vec::new()));
+            for aspect in [0.0, 0.1, 0.4, 0.5625, 1.0, 16.0 / 9.0, 3.2, 20.0, f32::NAN, f32::INFINITY] {
+                rt.screen.aspect = aspect;
+                for to in [-5000.0, -40.0, 0.0, 40.0, 5000.0] {
+                    let grip = Grip::Panel(true);
+                    let start = ui.grip_size(&rt, grip);
+                    ui.resize(&mut rt, grip, start, (0.0, 0.0), to, to);
+                    let (w, h) = ui.picture_size(&rt);
+                    assert!((100.0..=SCREEN_W.1).contains(&w) && (100.0..=SCREEN_MAX_H + 0.01).contains(&h), "{spot:?} {aspect} {to}: {w} x {h}");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HWND_TOPMOST, IsIconic, IsWindowVisible, RemovePropW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SetPropW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SetPropW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, SWP_ASYNCWINDOWPOS,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows_core::{PCWSTR, PWSTR, w};
@@ -472,6 +472,15 @@ pub fn is_screenshot_tool_active() -> bool {
 }
 
 /// Re-asserts topmost Z-order without moving or activating.
+/// Keeps a window over all others with the island right under it.
+pub fn keep_over(top: isize, island: isize) {
+    unsafe {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+        let _ = SetWindowPos(hwnd_of(top), Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd_of(island), Some(hwnd_of(top)), 0, 0, 0, 0, flags);
+    }
+}
+
 pub fn ensure_topmost(hwnd: isize) {
     if hwnd == 0 {
         return;

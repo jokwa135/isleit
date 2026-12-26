@@ -122,6 +122,8 @@ pub enum BgUpdate {
     Tray(hi_win::tray::TrayAction),
     Assist(crate::tandem::Update),
     Wallpaper([f32; 3]),
+    /// Rustyfiles' theme or font changed on disk.
+    ThemeFiles,
     /// Finished one-off job, with what to say about it.
     Done(&'static str),
     /// A video picked in the file dialog.

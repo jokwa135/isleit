@@ -256,7 +256,7 @@ pub struct Settings {
     pub peek_strip: bool,
     /// Folder for the screen's web cache and sign-ins; empty keeps it with the other data.
     pub web_cache_dir: String,
-    /// Width of the picture while the island is a screen.
+    /// Width of a 16:9 picture while the island is a screen. Other shapes take up about as much room.
     pub screen_w: f32,
 
     pub auto_hide: bool,
@@ -807,13 +807,10 @@ impl Settings {
         s
     }
 
-    pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(data_dir)?;
-        let path = data_dir.join("settings.json");
-        let tmp = data_dir.join("settings.json.tmp");
-        let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)
+    pub fn save(&self, data_dir: &Path) {
+        crate::disk::write(data_dir.join("settings.json"), serde_json::to_vec_pretty(self).unwrap_or_default());
+        #[cfg(test)]
+        crate::disk::flush();
     }
 
     /// Reloads Rustyfiles' `theme.toml` and `font` with explicit OS dark-mode resolution for `theme = "system"`.
@@ -1125,7 +1122,7 @@ mod tests {
             frost: 0.77,
             ..Default::default()
         };
-        s.save(&tmp).unwrap();
+        s.save(&tmp);
 
         let loaded = Settings::load_with_system_dark(&tmp, true);
         assert_eq!(loaded.shape, IslandShape::Floating);
@@ -1215,7 +1212,7 @@ tab_active = "#B477092B"
         };
         s.toggle_widget("focus");
         s.set_active_bg("#EEEEEE".into());
-        s.save(&tmp).unwrap();
+        s.save(&tmp);
 
         let loaded = Settings::load_with_system_dark(&tmp, false);
         assert!(!loaded.is_widget_enabled("focus"));
@@ -1240,7 +1237,7 @@ tab_active = "#B477092B"
             source: "addon".into(),
             enabled: true,
         });
-        s.save(&tmp).unwrap();
+        s.save(&tmp);
         let loaded = Settings::load_with_system_dark(&tmp, true);
         let p = loaded.plugins.iter().find(|p| p.id == "hyperclack").unwrap();
         assert_eq!(p.name, "CLACKit");
@@ -1272,7 +1269,7 @@ tab_active = "#B477092B"
             sync_rustyfiles_glass: false,
             ..Default::default()
         };
-        s.save(&tmp).unwrap();
+        s.save(&tmp);
         let loaded = Settings::load_with_system_dark(&tmp, true);
         assert_eq!(loaded.nav_style, NavStyle::Dock);
         assert!(loaded.clock_12h);

@@ -7,13 +7,10 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-fn atomic_write<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value).unwrap_or_default())?;
-    std::fs::rename(tmp, path)
+fn atomic_write<T: Serialize>(path: &Path, value: &T) {
+    crate::disk::write(path.to_path_buf(), serde_json::to_vec_pretty(value).unwrap_or_default());
+    #[cfg(test)]
+    crate::disk::flush();
 }
 
 fn hash_str(s: &str) -> String {
@@ -127,19 +124,19 @@ impl ClipboardStore {
     pub fn toggle_pin(&mut self, id: &str) {
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.pinned = !item.pinned;
-            let _ = atomic_write(&self.path, &self.items);
+            atomic_write(&self.path, &self.items);
         }
     }
 
     pub fn remove(&mut self, id: &str) {
         self.items.retain(|i| i.id != id);
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
     }
 
     /// Removes everything except pinned clips.
     pub fn clear(&mut self) {
         self.items.retain(|i| i.pinned);
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
     }
 
     pub fn search(&self, query: &str) -> Vec<&ClipItem> {
@@ -162,7 +159,7 @@ impl ClipboardStore {
                 break;
             }
         }
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
     }
 }
 
@@ -206,20 +203,20 @@ impl NotesStore {
                 updated_at: now,
             },
         );
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
         id
     }
 
     pub fn toggle_pin(&mut self, id: &str) {
         if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
             n.pinned = !n.pinned;
-            let _ = atomic_write(&self.path, &self.items);
+            atomic_write(&self.path, &self.items);
         }
     }
 
     pub fn remove(&mut self, id: &str) {
         self.items.retain(|n| n.id != id);
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
     }
 
     pub fn ordered(&self) -> Vec<&NoteItem> {
@@ -297,22 +294,22 @@ impl InboxStore {
             // Saved before its sender was known
             if old.app_id.is_empty() && !item.app_id.is_empty() {
                 *old = NotificationItem { received_at: old.received_at, read: old.read, ..item };
-                let _ = atomic_write(&self.path, &self.items);
+                atomic_write(&self.path, &self.items);
             }
             return false;
         }
         self.items.insert(0, item);
         self.items.sort_by_key(|a| std::cmp::Reverse(a.received_at));
         self.items.truncate(self.max_items);
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
         true
     }
 
     pub fn dismiss(&mut self, id: u64) {
         self.record_dismissed(id);
         self.items.retain(|n| n.id != id);
-        let _ = atomic_write(&self.path, &self.items);
-        let _ = atomic_write(&self.dismissed_path, &self.dismissed_ids);
+        atomic_write(&self.path, &self.items);
+        atomic_write(&self.dismissed_path, &self.dismissed_ids);
     }
 
     pub fn mark_read(&mut self, id: u64) {
@@ -320,7 +317,7 @@ impl InboxStore {
             && !n.read
         {
             n.read = true;
-            let _ = atomic_write(&self.path, &self.items);
+            atomic_write(&self.path, &self.items);
         }
     }
 
@@ -328,7 +325,7 @@ impl InboxStore {
         for n in &mut self.items {
             n.read = true;
         }
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
     }
 
     pub fn clear(&mut self) {
@@ -337,8 +334,8 @@ impl InboxStore {
             self.record_dismissed(id);
         }
         self.items.clear();
-        let _ = atomic_write(&self.path, &self.items);
-        let _ = atomic_write(&self.dismissed_path, &self.dismissed_ids);
+        atomic_write(&self.path, &self.items);
+        atomic_write(&self.dismissed_path, &self.dismissed_ids);
     }
 
     pub fn unread_count(&self) -> usize {
@@ -397,19 +394,19 @@ impl ShelfStore {
             added += 1;
         }
         if added > 0 {
-            let _ = atomic_write(&self.path, &self.items);
+            atomic_write(&self.path, &self.items);
         }
         added
     }
 
     pub fn remove(&mut self, path: &Path) {
         self.items.retain(|i| i.path != path);
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
-        let _ = atomic_write(&self.path, &self.items);
+        atomic_write(&self.path, &self.items);
     }
 
     /// Zips all files and directories currently on the shelf into `dest_zip` (streaming, deduplicated).

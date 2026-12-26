@@ -111,7 +111,6 @@ struct AppState {
     quit: bool,
     last_frame: Instant,
     last_second_tick: Instant,
-    last_glass_sync: Instant,
 }
 
 thread_local! {
@@ -316,6 +315,8 @@ fn spawn_background_pollers(
             let mut tick = 0u64;
             let mut wallpaper_at = None;
             let mut last_battray_empty = false;
+            // Only follows the theme files, to know when they change
+            let mut theme = Settings::default();
             let plugins_dir = data_dir.join("plugins");
             let mut last_dir_sig = dir_signature(&plugins_dir);
             let mut last_poll_at: HashMap<String, Instant> = HashMap::new();
@@ -338,6 +339,9 @@ fn spawn_background_pollers(
                         last_battray_empty = true;
                         let _ = tx.send(BgUpdate::BatTray(Vec::new()));
                     }
+                }
+                if tick.is_multiple_of(3) && theme.reload_rustyfiles_theme_with_system(false, hi_win::system::system_prefers_dark()) {
+                    let _ = tx.send(BgUpdate::ThemeFiles);
                 }
                 if tick.is_multiple_of(5) {
                     let stamp = hi_win::picture::wallpaper_stamp();
@@ -807,7 +811,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     return;
                 }
                 if app.settings_ui.active_slider.take().is_some() {
-                    let _ = app.rt.settings.save(&app.rt.data_dir);
+                    app.rt.settings.save(&app.rt.data_dir);
                     return;
                 }
                 if let Some(hit) = app.settings_ui.hit_test(x, y) {
@@ -985,13 +989,13 @@ fn handle_island_action(app: &mut AppState, act: IslandAction) {
             app.rt.focus.set_noise(mode);
             app.rt.settings.zen_noise = mode;
             app.rt.sync_zen_outputs(app.island_hwnd);
-            let _ = app.rt.settings.save(&app.rt.data_dir);
+            app.rt.settings.save(&app.rt.data_dir);
         }
         IslandAction::ToggleZenDim => {
             app.rt.focus.toggle_dim();
             app.rt.settings.zen_dim_screen = app.rt.focus.dim_screen;
             app.rt.sync_zen_outputs(app.island_hwnd);
-            let _ = app.rt.settings.save(&app.rt.data_dir);
+            app.rt.settings.save(&app.rt.data_dir);
         }
         IslandAction::ToggleMute => {
             app.rt.audio.master_muted = !app.rt.audio.master_muted;
@@ -1273,7 +1277,7 @@ fn handle_settings_action(app: &mut AppState, act: SettingsAction) {
         SettingsAction::QuitApp => app.quit = true,
         SettingsAction::Slider(_) => {}
     }
-    let _ = app.rt.settings.save(&app.rt.data_dir);
+    app.rt.settings.save(&app.rt.data_dir);
 }
 
 fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
@@ -1331,7 +1335,7 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
         IpcCommand::SetDarkMode(dark) => {
             app.rt.settings.dark_mode = dark;
             app.rt.settings.reload_rustyfiles_theme_with_system(false, hi_win::system::system_prefers_dark());
-            let _ = app.rt.settings.save(&app.rt.data_dir);
+            app.rt.settings.save(&app.rt.data_dir);
             app.dirty_settings = true;
         }
         IpcCommand::SetWidget(w) => {
@@ -1347,7 +1351,7 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
         IpcCommand::SetShape(sh) => {
             app.rt.settings.shape = sh;
             app.rt.motion.kick_pulse(22.0, 10.0);
-            let _ = app.rt.settings.save(&app.rt.data_dir);
+            app.rt.settings.save(&app.rt.data_dir);
             app.dirty_settings = true;
         }
         IpcCommand::SetTheme(t) => {
@@ -1369,17 +1373,17 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
         IpcCommand::SetNavStyle(nav) => {
             app.rt.settings.nav_style = nav;
             app.rt.motion.kick_pulse(12.0, 6.0);
-            let _ = app.rt.settings.save(&app.rt.data_dir);
+            app.rt.settings.save(&app.rt.data_dir);
             app.dirty_settings = true;
         }
         IpcCommand::SetClock12h(on) => {
             app.rt.settings.clock_12h = on;
-            let _ = app.rt.settings.save(&app.rt.data_dir);
+            app.rt.settings.save(&app.rt.data_dir);
             app.dirty_settings = true;
         }
         IpcCommand::SetOpacity(op) => {
             app.rt.settings.opacity = op.clamp(0.15, 1.0);
-            let _ = app.rt.settings.save(&app.rt.data_dir);
+            app.rt.settings.save(&app.rt.data_dir);
             app.dirty_settings = true;
         }
         IpcCommand::ShelfAdd(paths) => {
@@ -1394,7 +1398,7 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
                 app.rt.settings.plugins.push(plugin);
             }
             sync_poller_state(app);
-            let _ = app.rt.settings.save(&app.rt.data_dir);
+            app.rt.settings.save(&app.rt.data_dir);
             app.dirty_settings = true;
         }
         IpcCommand::PushWidget(card) => {
@@ -1576,40 +1580,39 @@ fn create_windows(origin: (i32, i32), island_scale: f32) -> (isize, isize) {
 /// Keeps the live picture in the island's shape, and hides it while the island shows something else.
 fn step_screen(app: &mut AppState) {
     let Some(host) = &mut app.host else { return };
-    if host.is_gone() {
+    if app.rt.screen.source.is_none() {
+        return;
+    }
+    let seen = host.seen();
+    if seen.gone {
         gestures::close_screen(app);
         gestures::toast(app, "It closed", "");
         return;
     }
-    if let Some(a) = host.aspect()
+    if let Some(a) = seen.aspect
         && (a - app.rt.screen.aspect).abs() > 0.01
     {
         app.rt.screen.aspect = a;
         app.dirty_island = true;
     }
-    if let (Some(title), Some(screen::Source::Page { title: shown, .. })) = (host.title(), &mut app.rt.screen.source)
+    if let (Some(title), Some(screen::Source::Page { title: shown, .. })) = (seen.title, &mut app.rt.screen.source)
         && *shown != title
     {
         *shown = title;
         app.dirty_island = true;
     }
-    app.rt.screen.loading = host.is_loading();
-    let address = host.address();
-    if app.rt.screen.address != address {
-        app.rt.screen.address = address;
+    if (app.rt.screen.loading, &app.rt.screen.address) != (seen.loading, &seen.address) {
+        app.rt.screen.loading = seen.loading;
+        app.rt.screen.address = seen.address;
         app.dirty_island = true;
     }
     // The player's own full screen button fills the island's screen
-    if host.is_full() && app.rt.screen.source.is_some() {
+    if seen.full {
         let r = app.island_ui.place.screens.get(app.island_ui.place.screen).map(|s| s.rect);
         host.place(r.map(|(x, y, w, h)| Frame { at: (x, y, w, h), shape: Shape::Round((x, y, w, h, 0)), holes: Vec::new(), inset: (0, 0, 0, 0) }));
         return;
     }
     let shown = app.rt.showing() && app.rt.pose == IslandPose::Expanded && !app.island_ui.peeking;
-    if shown && app.island_ui.is_settled(&app.rt) {
-        // Starting the browser takes a moment, which must not interrupt the opening
-        host.start();
-    }
     host.place(shown.then(|| picture_frame(&app.island_ui, &app.rt)));
 }
 
@@ -1941,7 +1944,6 @@ fn main() {
             quit: false,
             last_frame: Instant::now(),
             last_second_tick: Instant::now(),
-            last_glass_sync: Instant::now(),
         });
     });
 
@@ -2247,6 +2249,16 @@ fn main() {
                         app.dirty_island = true;
                         app.dirty_settings = true;
                     }
+                    BgUpdate::ThemeFiles => {
+                        let dark = app.rt.settings.dark_mode;
+                        if app.rt.settings.sync_rustyfiles_glass
+                            && app.rt.settings.reload_rustyfiles_theme_with_system(false, hi_win::system::system_prefers_dark())
+                        {
+                            app.rt.settings.dark_mode = dark;
+                            app.dirty_island = true;
+                            app.dirty_settings = true;
+                        }
+                    }
                     BgUpdate::Done(what) => gestures::toast(app, what, ""),
                     BgUpdate::Watch(path) => {
                         if let Some(url) = hi_win::windows::page_address(&path) {
@@ -2297,9 +2309,9 @@ fn main() {
                     app.dirty_island = true;
                 }
                 if app.rt.pose != IslandPose::Tucked {
-                    island_win::ensure_topmost(app.island_hwnd);
-                    if let Some(h) = &app.host {
-                        h.raise();
+                    match &app.host {
+                        Some(h) if h.is_placed() => island_win::keep_over(h.window(), app.island_hwnd),
+                        _ => island_win::ensure_topmost(app.island_hwnd),
                     }
                     if app.rt.focus.running
                         || (app.rt.pose == IslandPose::Expanded
@@ -2310,18 +2322,6 @@ fn main() {
                     {
                         app.dirty_island = true;
                     }
-                }
-            }
-
-            if app.rt.settings.sync_rustyfiles_glass
-                && app.last_glass_sync.elapsed() >= Duration::from_secs(3)
-            {
-                app.last_glass_sync = Instant::now();
-                let prev_dark = app.rt.settings.dark_mode;
-                if app.rt.settings.reload_rustyfiles_theme_with_system(false, hi_win::system::system_prefers_dark()) {
-                    app.rt.settings.dark_mode = prev_dark;
-                    app.dirty_island = true;
-                    app.dirty_settings = true;
                 }
             }
 
@@ -2591,7 +2591,7 @@ fn main() {
             if let Some(picked) = hi_win::system::pick_color_dialog(settings_hwnd, &cur) {
                 with_app(|app| {
                     set_target_color(&mut app.rt.settings, target, picked);
-                    let _ = app.rt.settings.save(&app.rt.data_dir);
+                    app.rt.settings.save(&app.rt.data_dir);
                     app.dirty_settings = true;
                     app.dirty_island = true;
                 });
@@ -2737,6 +2737,7 @@ fn main() {
     }
 
     hi_win::tray::stop_tray();
+    hi_core::disk::flush();
     let rpc_path = data_dir.join("rpc.json");
     if let Ok(bytes) = std::fs::read(&rpc_path)
         && let Ok(info) = serde_json::from_slice::<ipc::RpcInfo>(&bytes)

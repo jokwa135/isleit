@@ -328,6 +328,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "jiff",
+ "log",
  "serde",
  "serde_json",
  "sha2",

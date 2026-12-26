@@ -180,9 +180,7 @@ pub fn cursor_for(grip: Grip, above: bool) -> windows_core::PCWSTR {
 }
 
 pub fn save(app: &AppState) {
-    if let Err(e) = app.rt.settings.save(&app.rt.data_dir) {
-        log::warn!("settings not saved: {e}");
-    }
+    app.rt.settings.save(&app.rt.data_dir);
 }
 
 fn dropped(d: Dragged) -> Dropped {
@@ -313,7 +311,7 @@ pub fn submit(app: &mut AppState) {
 
 fn host(app: &mut AppState) -> Option<&mut ScreenHost> {
     if app.host.is_none() {
-        app.host = ScreenHost::new(app.island_hwnd);
+        app.host = ScreenHost::new();
         if let Some(h) = &app.host
             && !app.allow_capture
         {
@@ -328,24 +326,25 @@ pub fn watch_page(app: &mut AppState, url: String) {
         "" => app.rt.data_dir.join("webview"),
         dir => dir.into(),
     };
-    let ok = host(app).is_some_and(|h| h.show_page(&url, &dir));
-    start_screen(app, ok, Source::page(url));
+    let ok = host(app).map(|h| h.show_page(&url, &dir)).is_some();
+    start_screen(app, ok, Source::page(url), 16.0 / 9.0);
 }
 
 pub fn watch_window(app: &mut AppState, hwnd: isize) {
     let title = hi_win::windows::list_open().into_iter().find(|w| w.hwnd == hwnd).map(|w| w.title).unwrap_or_default();
-    let ok = host(app).is_some_and(|h| h.show_window(hwnd));
-    start_screen(app, ok, Source::Window { hwnd, title });
+    let ok = host(app).map(|h| h.show_window(hwnd)).is_some();
+    start_screen(app, ok, Source::Window { hwnd, title }, hi_win::windows::shape_of(hwnd).unwrap_or(16.0 / 9.0));
 }
 
 /// Turns the island into a screen.
-fn start_screen(app: &mut AppState, ok: bool, source: Source) {
+fn start_screen(app: &mut AppState, ok: bool, source: Source, aspect: f32) {
     if !ok {
         close_screen(app);
         toast(app, "Can't show it", "");
         return;
     }
-    app.rt.screen.aspect = app.host.as_ref().and_then(ScreenHost::aspect).unwrap_or(16.0 / 9.0);
+    app.rt.screen.aspect = aspect;
+    app.rt.screen.loading = matches!(source, Source::Page { .. });
     app.rt.screen.source = Some(source);
     app.rt.screen.address = None;
     app.island_ui.stop_typing();
