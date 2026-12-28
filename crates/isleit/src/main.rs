@@ -253,6 +253,9 @@ fn run_plugin_poll_command(p: &PluginEntry) -> Option<LivePluginCard> {
             accent,
             pulse: false,
             command: p.command.clone(),
+            pid: None,
+            ttl_secs: None,
+            updated_at: jiff::Timestamp::now(),
         });
     }
     let first_line = text.lines().next().unwrap_or("").trim().to_string();
@@ -266,6 +269,9 @@ fn run_plugin_poll_command(p: &PluginEntry) -> Option<LivePluginCard> {
         accent: p.accent.clone(),
         pulse: false,
         command: p.command.clone(),
+        pid: None,
+        ttl_secs: None,
+        updated_at: jiff::Timestamp::now(),
     })
 }
 
@@ -1392,8 +1398,13 @@ fn handle_ipc(app: &mut AppState, cmd: IpcCommand) {
         IpcCommand::ActivityUpdate(act) => app.rt.hub.upsert_activity(act),
         IpcCommand::ActivityClear(id) => app.rt.hub.remove_activity(&id),
         IpcCommand::RegisterPlugin(plugin) => {
-            if let Some(existing) = app.rt.settings.plugins.iter_mut().find(|p| p.id == plugin.id) {
+            if hi_core::settings::is_own_id(&plugin.id) {
+                return;
+            }
+            if let Some(existing) = app.rt.settings.plugins.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&plugin.id)) {
+                let enabled = existing.enabled;
                 *existing = plugin;
+                existing.enabled = enabled;
             } else {
                 app.rt.settings.plugins.push(plugin);
             }
@@ -2272,6 +2283,9 @@ fn main() {
 
             if app.last_second_tick.elapsed() >= Duration::from_secs(1) {
                 app.last_second_tick = Instant::now();
+                if app.rt.prune_stale_cards() {
+                    app.dirty_island = true;
+                }
                 if let Some(finished) = app.rt.focus.tick_second(&app.rt.data_dir) {
                     app.rt.sync_zen_outputs(app.island_hwnd);
                     let (title, value) = match finished {

@@ -271,8 +271,8 @@ impl Palette {
                 gold: Color::from_rgba_u32(0xF2D08FFF),
                 green: Color::from_rgba_u32(0x4ADE80FF),
                 danger: Color::from_rgba_u32(0xE78A4EFF),
-                display_font: "Segoe UI Variable Text".to_string(),
-                ui_font: "Segoe UI Variable Text".to_string(),
+                display_font: "GoldmanUI".to_string(),
+                ui_font: "GoldmanUI".to_string(),
             }
         } else {
             Self {
@@ -296,8 +296,8 @@ impl Palette {
                 gold: Color::from_rgba_u32(0xB47709FF),
                 green: Color::from_rgba_u32(0x15803DFF),
                 danger: Color::from_rgba_u32(0x9A4A12FF),
-                display_font: "Segoe UI Variable Text".to_string(),
-                ui_font: "Segoe UI Variable Text".to_string(),
+                display_font: "GoldmanUI".to_string(),
+                ui_font: "GoldmanUI".to_string(),
             }
         }
     }

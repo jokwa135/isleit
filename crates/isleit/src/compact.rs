@@ -94,6 +94,7 @@ impl IslandUi {
             _ => match rt.live_cards.first() {
                 Some(card) if !card.value.is_empty() => 48.0,
                 Some(_) => 14.0,
+                None if !rt.hub.is_empty() => 46.0,
                 None if rt.audio.master_peak > 0.02 => 28.0,
                 None => 0.0,
             },
@@ -103,8 +104,9 @@ impl IslandUi {
     fn badge_w(rt: &IslandRuntime) -> f32 {
         match rt.inbox.unread_count() {
             0 => 0.0,
-            1..=9 => 34.0,
-            _ => 40.0,
+            1..=9 => 38.0,
+            10..=99 => 44.0,
+            _ => 50.0,
         }
     }
 
@@ -439,6 +441,12 @@ impl IslandUi {
                     draw_status_led(c, right - 4.0, cy, 3.2, ac);
                     let small = pal.small_text.with_alpha(pal.small_text.a * alpha);
                     c.draw_text_font(&pal.display_font, &card.value, right - 56.0, py, 46.0, ph, 10.5, FontWeight::SemiBold, small, TextAlign::Right);
+                } else if let Some(act) = rt.hub.activities().first() {
+                    let gold = pal.gold.with_alpha(alpha);
+                    draw_status_led(c, right - 4.0, cy, 3.2, gold);
+                    let pct = format!("{}%", (act.progress * 100.0).round() as i32);
+                    let small = pal.small_text.with_alpha(pal.small_text.a * alpha);
+                    c.draw_text_font(&pal.display_font, &pct, right - 50.0, py, 40.0, ph, 10.5, FontWeight::SemiBold, small, TextAlign::Right);
                 } else if used > 0.0 {
                     draw_spectrum_bars(c, right - 22.0, cy, 22.0, 12.0, &self.spectrum[..4], accent);
                 }
@@ -457,8 +465,8 @@ impl IslandUi {
         let hov = self.is_hovered(x, y, w, 18.0);
         c.draw_liquid_glass_box(x, y, w, 18.0, 9.0, pal.accent, GlassKind::Jewel, if hov { 0.75 } else { 0.45 }, pal.is_dark, if hov { 0.72 } else { 0.52 } * alpha);
         let ink = pal.on_accent().with_alpha(alpha);
-        icons::draw(c, icons::BELL, x + 4.5, y + 3.5, 10.5, ink);
-        c.draw_text_font(&pal.display_font, &text, x + 15.0, y, w - 18.0, 18.0, 9.5, FontWeight::Bold, ink, TextAlign::Center);
+        icons::draw(c, icons::BELL, x + 5.0, y + 3.0, 12.0, ink);
+        c.draw_text_font(&pal.display_font, &text, x + 17.0, y, w - 21.0, 18.0, 9.5, FontWeight::Bold, ink, TextAlign::Center);
         self.hits.push(HitTarget { x: x - 2.0, y: py, w: w + 4.0, h: ph, action: IslandAction::OpenTab(WidgetTab::Inbox), slider: None });
     }
 
@@ -470,7 +478,7 @@ impl IslandUi {
         let tall = r.h > 48.0;
         let cy = if tall { r.y + 20.0 } else { r.y + r.h * 0.5 };
         if rt.active_toast_tab == Some(WidgetTab::Inbox) {
-            icons::draw(c, icons::BELL, r.x + 13.0, cy - 6.0, 12.0, tint);
+            icons::draw(c, icons::BELL, r.x + 13.0, (cy - 6.5).round(), 13.0, tint);
         } else {
             draw_status_led(c, r.x + 18.0, cy, 4.2 * (0.72 + 0.28 * (self.clock_phase * 1.6).sin().abs()), tint);
         }
@@ -560,7 +568,7 @@ impl IslandUi {
     /// more of it instead of allowing it.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_decision(&mut self, c: &mut Canvas<'_>, pal: &Palette, x: f32, y: f32, id: &str, whole: bool, alpha: f32) {
-        for (i, (label, allow)) in [("Deny", false), (if whole { "Allow" } else { "See all" }, true)].into_iter().enumerate() {
+        for (i, (label, allow)) in [("Deny", false), (if whole { "Allow" } else { "Details" }, true)].into_iter().enumerate() {
             let bx = x + i as f32 * 73.0;
             let hov = self.is_hovered(bx, y, 68.0, 30.0);
             let (fill, ink) = if allow {

@@ -340,6 +340,9 @@ pub fn to_live_cards(devices: &[BatteryDeviceInfo]) -> Vec<LivePluginCard> {
                 accent: Some(accent_for_pct(d.percent, d.charging).into()),
                 pulse: false,
                 command: String::new(),
+                pid: None,
+                ttl_secs: None,
+                updated_at: jiff::Timestamp::now(),
             }
         })
         .collect()

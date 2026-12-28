@@ -250,7 +250,7 @@ pub struct Settings {
     /// The agent's avatar.
     pub face: bool,
     pub tandem: bool,
-    /// Full path of Tandem's howl.exe when it is not in its usual place.
+    /// Full path of Tandem's tandem.exe when it is not in its usual place.
     pub tandem_exe: String,
     /// Leaves a thin strip at the edge when the island hides.
     pub peek_strip: bool,
@@ -512,14 +512,15 @@ impl Settings {
     }
 
     pub fn load_plugins_folder(&mut self, data_dir: &Path) {
-        // Current Rustyfiles add-ons first, then the legacy folder
+        // Current Rustyfiles add-ons first, then legacy folder, then per-user sibling -it installs
         let addon_roots: Vec<PathBuf> = dirs::data_local_dir()
             .map(|d| vec![d.join("rustyfiles-addons"), d.join("rustyfiles").join("addons")])
             .unwrap_or_default();
-        self.load_plugins_from(&data_dir.join("plugins"), &addon_roots);
+        let programs_dir = dirs::data_local_dir().map(|d| d.join("Programs"));
+        self.load_plugins_from(&data_dir.join("plugins"), &addon_roots, programs_dir.as_deref());
     }
 
-    fn load_plugins_from(&mut self, plugins_dir: &Path, addon_roots: &[PathBuf]) {
+    fn load_plugins_from(&mut self, plugins_dir: &Path, addon_roots: &[PathBuf], programs_dir: Option<&Path>) {
         use std::collections::HashSet;
 
         let mut seen_file_plugins: HashSet<String> = HashSet::new();
@@ -580,32 +581,36 @@ impl Settings {
                 let Some(exe) = exe else { continue };
                 let (name, accent) = addon_display_meta(&id, folder_name);
                 seen_addons.insert(id.clone());
-                if let Some(existing) = self.plugins.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&id)) {
-                    existing.name = name;
-                    existing.command = exe;
-                    if existing.accent.is_none() {
-                        existing.accent = accent;
-                    }
-                    if existing.source.is_empty() {
-                        existing.source = "addon".into();
-                    }
-                } else {
-                    self.plugins.push(PluginEntry {
-                        id,
-                        name,
-                        description: String::new(),
-                        command: exe,
-                        poll_command: String::new(),
-                        poll_secs: default_poll_secs(),
-                        accent,
-                        source: "addon".into(),
-                        enabled: true,
-                    });
-                }
+                self.upsert_discovered_addon(id, name, exe, accent);
             }
         }
 
-        // Remove deleted drop-in manifests and stale empty add-on entries
+        // 3. Installed sibling -it suite apps in `%LOCALAPPDATA%\Programs\<AppName>`
+        if let Some(programs) = programs_dir {
+            for &(id, folder) in SIBLING_APPS {
+                if seen_file_plugins.contains(id) || seen_addons.contains(id) {
+                    continue;
+                }
+                let dir = programs.join(folder);
+                if !dir.is_dir() {
+                    continue;
+                }
+                if let Some(plugin) = read_addon_manifest(&dir) {
+                    if !is_own_id(&plugin.id) {
+                        seen_addons.insert(id.to_string());
+                        seen_addons.insert(plugin.id.to_ascii_lowercase());
+                        self.upsert_plugin(plugin);
+                    }
+                    continue;
+                }
+                let Some(exe) = find_first_exe(&dir, 0) else { continue };
+                let (name, accent) = addon_display_meta(id, folder);
+                seen_addons.insert(id.to_string());
+                self.upsert_discovered_addon(id.to_string(), name, exe, accent);
+            }
+        }
+
+        // Remove deleted drop-in manifests and stale/uninstalled add-on entries
         self.plugins.retain(|p| {
             let key = p.id.to_ascii_lowercase();
             if is_own_id(&key) {
@@ -614,11 +619,36 @@ impl Settings {
             if p.source == "plugin" {
                 return seen_file_plugins.contains(&key);
             }
-            if p.source == "addon" && p.command.is_empty() && p.poll_command.is_empty() {
-                return seen_addons.contains(&key);
+            if p.source == "addon" && p.poll_command.is_empty() {
+                return seen_addons.contains(&key) || (!p.command.is_empty() && Path::new(&p.command).exists());
             }
             true
         });
+    }
+
+    fn upsert_discovered_addon(&mut self, id: String, name: String, exe: String, accent: Option<String>) {
+        if let Some(existing) = self.plugins.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&id)) {
+            existing.name = name;
+            existing.command = exe;
+            if existing.accent.is_none() {
+                existing.accent = accent;
+            }
+            if existing.source.is_empty() {
+                existing.source = "addon".into();
+            }
+        } else {
+            self.plugins.push(PluginEntry {
+                id,
+                name,
+                description: String::new(),
+                command: exe,
+                poll_command: String::new(),
+                poll_secs: default_poll_secs(),
+                accent,
+                source: "addon".into(),
+                enabled: true,
+            });
+        }
     }
 
     /// Adds or replaces a plugin, keeping the user's on/off choice.
@@ -636,7 +666,7 @@ impl Settings {
         self.synced_font
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Segoe UI Variable Text")
+            .unwrap_or("GoldmanUI")
     }
 
     /// Parses `silhouette_color` (`#RRGGBB`) into normalized `[r, g, b]` floats.
@@ -991,7 +1021,17 @@ fn read_addon_manifest(dir: &Path) -> Option<PluginEntry> {
     Some(plugin)
 }
 
-fn is_own_id(id: &str) -> bool {
+/// Sibling `-it` suite apps auto-discovered from `%LOCALAPPDATA%\Programs\<Folder>`.
+const SIBLING_APPS: &[(&str, &str)] = &[
+    ("clackit", "CLACKit"),
+    ("stackit", "STACKit"),
+    ("rgbit", "RGBit"),
+    ("ripit", "RIPit"),
+    ("wipeit", "WIPEit"),
+    ("infraredit", "INFRAREDit"),
+];
+
+pub fn is_own_id(id: &str) -> bool {
     id.eq_ignore_ascii_case("isleit") || id.eq_ignore_ascii_case("hyperisle")
 }
 
@@ -999,6 +1039,11 @@ fn addon_display_meta(id: &str, raw_folder: &str) -> (String, Option<String>) {
     match id {
         "battray" => ("BatTray".into(), Some("#4ADE80".into())),
         "hyperclack" | "clackit" => ("CLACKit".into(), Some("#F2D08F".into())),
+        "stackit" => ("STACKit".into(), Some("#60A5FA".into())),
+        "rgbit" => ("RGBit".into(), Some("#A78BFA".into())),
+        "ripit" => ("RIPit".into(), Some("#F87171".into())),
+        "wipeit" => ("WIPEit".into(), Some("#34D399".into())),
+        "infraredit" => ("INFRAREDit".into(), Some("#FB7185".into())),
         "hyperdownload" => ("HyperDownload".into(), Some("#60A5FA".into())),
         "hypersnip" => ("HyperSnip".into(), Some("#D36468".into())),
         "hypertask" => ("HyperTask".into(), Some("#A78BFA".into())),
@@ -1170,10 +1215,35 @@ mod tests {
         std::fs::write(version.join("isleit-plugin.json"), r#"{"id":"demo","name":"Demo App","command":"demo.exe"}"#).unwrap();
 
         let mut s = Settings::default();
-        s.load_plugins_from(&tmp.join("plugins"), &[tmp.join("addons")]);
+        s.load_plugins_from(&tmp.join("plugins"), &[tmp.join("addons")], None);
         assert_eq!(s.plugins.len(), 1);
         assert_eq!(s.plugins[0].name, "Demo App");
         assert_eq!(s.plugins[0].command, version.join("demo.exe").to_string_lossy());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sibling_it_apps_are_discovered_from_programs_folder() {
+        let tmp = std::env::temp_dir().join(format!("hi-settings-siblings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let programs = tmp.join("Programs");
+        for (folder, exe) in [
+            ("CLACKit", "clackit.exe"),
+            ("STACKit", "stackit.exe"),
+            ("RGBit", "rgbit.exe"),
+            ("RIPit", "ripit.exe"),
+            ("WIPEit", "wipeit.exe"),
+            ("INFRAREDit", "infraredit.exe"),
+        ] {
+            let dir = programs.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(exe), b"").unwrap();
+        }
+        let mut s = Settings::default();
+        assert_eq!(s.effective_font(), "GoldmanUI");
+        s.load_plugins_from(&tmp.join("plugins"), &[], Some(&programs));
+        let names: Vec<&str> = s.plugins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["CLACKit", "STACKit", "RGBit", "RIPit", "WIPEit", "INFRAREDit"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1225,12 +1295,15 @@ tab_active = "#B477092B"
     fn clackit_renames_legacy_hyperclack_addon() {
         let tmp = std::env::temp_dir().join(format!("hi-settings-clackit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_exe = tmp.join("clack.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
         let mut s = Settings::default();
         s.plugins.push(PluginEntry {
             id: "hyperclack".into(),
             name: "HyperClack".into(),
             description: String::new(),
-            command: "C:\\clack.exe".into(),
+            command: fake_exe.to_string_lossy().into_owned(),
             poll_command: String::new(),
             poll_secs: 5,
             accent: Some("#F2D08F".into()),

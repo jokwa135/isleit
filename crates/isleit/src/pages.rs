@@ -216,7 +216,7 @@ impl IslandUi {
             _ => match t.busy.first() {
                 Some(b) => {
                     let s = b.since.elapsed().as_secs();
-                    format!("{} is working, {}:{:02}", b.agent, s / 60, s % 60)
+                    format!("{} · {}:{:02}", b.agent, s / 60, s % 60)
                 }
                 None => "Ready".into(),
             },
@@ -247,7 +247,7 @@ impl IslandUi {
             let whole = self.draw_wrapped(c, &pal.ui_font, &ask.detail, x + 12.0, body_y + 24.0, w - 172.0, 11.0, 14.0, 5, big);
             self.draw_decision(c, pal, x + w - 152.0, field_y - 46.0, &ask.id, whole, a);
         } else if t.lines.is_empty() {
-            let hint = if t.online { "Say something or type below" } else { "Tandem talks and types here once it runs" };
+            let hint = if t.online { "Ready" } else { "Offline" };
             c.draw_text_font(&pal.ui_font, hint, x, body_y, w, field_y - body_y - 6.0, 12.0, FontWeight::Medium, small, TextAlign::Center);
         } else {
             // Newest at the bottom; a click copies the line
@@ -268,14 +268,14 @@ impl IslandUi {
         if t.online {
             let agent = AGENTS[t.target % AGENTS.len()];
             self.draw_pill_btn(c, x, field_y + 1.0, 72.0, 28.0, agent, false, pal, a, IslandAction::AssistNextAgent);
-            self.draw_field(c, Field::Ask, "Type a message", x + 80.0, field_y, w - 80.0, pal, a, IslandAction::Type(Field::Ask), IslandAction::Submit);
+            self.draw_field(c, Field::Ask, "Message", x + 80.0, field_y, w - 80.0, pal, a, IslandAction::Type(Field::Ask), IslandAction::Submit);
         }
     }
 
     /// What the controls say: something that wants attention, or what is on.
     fn bar_says(&self, rt: &IslandRuntime) -> Option<(String, IslandAction)> {
         if let Some(a) = rt.assist.approvals.first() {
-            return Some((format!("{} asks for your OK", a.agent), IslandAction::AssistReview));
+            return Some((format!("{} needs approval", a.agent), IslandAction::AssistReview));
         }
         if let Some((t, _)) = &rt.active_toast {
             let text = if t.value.is_empty() { t.title.clone() } else { format!("{}: {}", t.title, t.value) };

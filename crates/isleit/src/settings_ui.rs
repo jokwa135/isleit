@@ -483,7 +483,7 @@ impl SettingsUi {
         }
 
         ry += 68.0;
-        Self::section(c, pal, "Volume bar", x, ry);
+        Self::section(c, pal, "Volume Bar", x, ry);
         ry += 22.0;
         let vw = (w - gap * 4.0) / 5.0;
         for (i, style) in VolumeStyle::ALL.into_iter().enumerate() {
@@ -764,8 +764,20 @@ impl SettingsUi {
             ("Source", "github.com/jokwa135/isleit"),
         ];
         for (idx, &(label, value)) in rows.iter().enumerate() {
+            let is_source = idx == 3;
+            let row_hov = is_source && self.is_hov(x + 116.0, ry, w - 116.0, 26.0);
+            let val_col = if row_hov { pal.accent } else { pal.big_text };
             c.draw_text_font(&pal.ui_font, label, x, ry + 2.0, 110.0, 22.0, 12.5, FontWeight::Medium, pal.small_text, TextAlign::Left);
-            c.draw_text_font(&pal.ui_font, value, x + 116.0, ry + 2.0, w - 116.0, 22.0, 12.5, FontWeight::SemiBold, pal.big_text, TextAlign::Right);
+            c.draw_text_font(&pal.ui_font, value, x + 116.0, ry + 2.0, w - 116.0, 22.0, 12.5, FontWeight::SemiBold, val_col, TextAlign::Right);
+            if is_source {
+                self.hits.push(SettingsHit {
+                    x: x + 116.0,
+                    y: ry,
+                    w: w - 116.0,
+                    h: 26.0,
+                    action: SettingsAction::OpenUrl(GITHUB_REPO_URL),
+                });
+            }
             if idx + 1 < rows.len() {
                 draw_divider(c, x, ry + 32.0, w, pal, 0.72);
             }

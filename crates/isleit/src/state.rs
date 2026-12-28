@@ -269,6 +269,27 @@ impl IslandRuntime {
         self.live_cards.retain(|c| c.id != id);
     }
 
+    /// Removes expired or dead-process live cards and stale activities.
+    /// Returns `true` if any item was removed.
+    pub fn prune_stale_cards(&mut self) -> bool {
+        let now = jiff::Timestamp::now();
+        let before = self.live_cards.len();
+        self.live_cards.retain(|c| {
+            if c.is_expired(now) {
+                return false;
+            }
+            if let Some(pid) = c.pid
+                && !hi_win::system::is_process_alive(pid)
+            {
+                return false;
+            }
+            true
+        });
+        let cards_pruned = self.live_cards.len() != before;
+        let acts_pruned = self.hub.prune_stale(now);
+        cards_pruned || acts_pruned
+    }
+
     pub fn sync_zen_outputs(&mut self, island_hwnd: isize) {
         self.zen_synth.set(self.focus.effective_noise(), self.focus.noise_volume);
         let dim = self.focus.effective_dim();

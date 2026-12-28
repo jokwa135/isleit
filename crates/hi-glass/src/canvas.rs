@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_APPEND_ALIGNED_ELEMENT, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
     D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_ANISOTROPIC,
     D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
     D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
     D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SUBRESOURCE_DATA,
@@ -35,7 +35,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWritePixelSnapping_Impl,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
+    IDWriteInMemoryFontFileLoader, IDWriteInlineObject, IDWritePixelSnapping_Impl,
     IDWriteTextFormat, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -43,9 +44,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
-use windows_core::{BOOL, IUnknown, PCSTR, PCWSTR, Ref, implement, w};
+use windows_core::{BOOL, IUnknown, Interface, PCSTR, PCWSTR, Ref, implement, w};
 
 const UI_SHADER_SRC: &str = include_str!("ui_pass.hlsl");
+const UI_FONT_DATA: &[u8] = include_bytes!("../../../assets/fonts/GoldmanUI-Regular.ttf");
+pub const UI_FONT_FAMILY: &str = "GoldmanUI";
 const INITIAL_VB_VERTS: usize = 8192;
 const MAX_TEXT_CACHE: usize = 512;
 
@@ -432,6 +435,28 @@ fn compile_ui_shader(entry: &str, target: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// Registers the bundled GoldmanUI font in a private DirectWrite collection without installing it.
+fn load_ui_fonts(
+    dwrite: &IDWriteFactory,
+) -> Result<(IDWriteFontCollection, IDWriteInMemoryFontFileLoader)> {
+    // SAFETY: `UI_FONT_DATA` is `'static`, so no external owner object is required.
+    unsafe {
+        let dwrite5: IDWriteFactory5 = dwrite.cast()?;
+        let loader = dwrite5.CreateInMemoryFontFileLoader()?;
+        dwrite5.RegisterFontFileLoader(&loader)?;
+        let file = loader.CreateInMemoryFontFileReference(
+            &dwrite5,
+            UI_FONT_DATA.as_ptr().cast(),
+            UI_FONT_DATA.len() as u32,
+            None,
+        )?;
+        let builder = dwrite5.CreateFontSetBuilder()?;
+        builder.AddFontFile(&file)?;
+        let fonts = dwrite5.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?;
+        Ok((fonts.cast()?, loader))
+    }
+}
+
 pub struct UiGpuRenderer {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -446,12 +471,24 @@ pub struct UiGpuRenderer {
     sampler: ID3D11SamplerState,
     white_srv: ID3D11ShaderResourceView,
     dwrite: IDWriteFactory,
+    ui_fonts: Option<IDWriteFontCollection>,
+    font_loader: Option<IDWriteInMemoryFontFileLoader>,
     text_renderer: IDWriteTextRenderer,
     formats: HashMap<FormatKey, IDWriteTextFormat>,
     svg_icons: HashMap<&'static str, Vec<Vec<(f32, f32)>>>,
     bitmaps: HashMap<&'static str, (ID3D11ShaderResourceView, u32, u32)>,
     text_cache: HashMap<TextKey, CachedText>,
     glow_cache: HashMap<TextKey, CachedText>,
+}
+
+impl Drop for UiGpuRenderer {
+    fn drop(&mut self) {
+        if let Some(loader) = self.font_loader.take() {
+            unsafe {
+                let _ = self.dwrite.UnregisterFontFileLoader(&loader);
+            }
+        }
+    }
 }
 
 impl UiGpuRenderer {
@@ -552,10 +589,12 @@ impl UiGpuRenderer {
             device.CreateRasterizerState(&rast_desc, Some(&mut raster_scissor))?;
 
             let samp_desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                Filter: D3D11_FILTER_ANISOTROPIC,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
                 AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
                 AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: -0.25,
+                MaxAnisotropy: 4,
                 MinLOD: 0.0,
                 MaxLOD: f32::MAX,
                 ..Default::default()
@@ -574,6 +613,10 @@ impl UiGpuRenderer {
             )?;
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let (ui_fonts, font_loader) = match load_ui_fonts(&dwrite) {
+                Ok((f, l)) => (Some(f), Some(l)),
+                Err(_) => (None, None),
+            };
             let text_renderer: IDWriteTextRenderer = GlyphCollector.into();
 
             Ok(Self {
@@ -590,6 +633,8 @@ impl UiGpuRenderer {
                 sampler: sampler.unwrap(),
                 white_srv,
                 dwrite,
+                ui_fonts,
+                font_loader,
                 text_renderer,
                 formats: HashMap::new(),
                 svg_icons: HashMap::new(),
@@ -694,11 +739,15 @@ impl UiGpuRenderer {
         }
         unsafe {
             let fam_w: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+            let collection = family
+                .eq_ignore_ascii_case(UI_FONT_FAMILY)
+                .then_some(self.ui_fonts.as_ref())
+                .flatten();
             let fmt = self
                 .dwrite
                 .CreateTextFormat(
                     PCWSTR(fam_w.as_ptr()),
-                    None,
+                    collection,
                     weight.to_dwrite(),
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -788,6 +837,17 @@ impl UiGpuRenderer {
         polylines
     }
 
+    fn create_mipmapped_bgra_srv(
+        device: &ID3D11Device,
+        w: u32,
+        h: u32,
+        base: Vec<u8>,
+    ) -> Result<ID3D11ShaderResourceView> {
+        let levels = build_mip_chain(w, h, base);
+        let data: Vec<_> = levels.iter().map(|(lw, _, px)| (*lw * 4, px.as_slice())).collect();
+        Self::create_srv_from_levels(device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, &data)
+    }
+
     fn get_png_srv(&mut self, id: &'static str, png_bytes: &[u8]) -> Option<(ID3D11ShaderResourceView, u32, u32)> {
         if let Some(cached) = self.bitmaps.get(id) {
             return Some(cached.clone());
@@ -797,8 +857,7 @@ impl UiGpuRenderer {
         if w == 0 || h == 0 {
             return None;
         }
-        let bgra = rgba_to_premul_bgra(img.as_raw());
-        let srv = Self::create_srv_from_bytes(&self.device, w, h, w * 4, DXGI_FORMAT_B8G8R8A8_UNORM, &bgra).ok()?;
+        let srv = Self::create_mipmapped_bgra_srv(&self.device, w, h, rgba_to_premul_bgra(img.as_raw())).ok()?;
         self.bitmaps.insert(id, (srv.clone(), w, h));
         Some((srv, w, h))
     }
@@ -810,13 +869,10 @@ impl UiGpuRenderer {
         }
         let img = image::load_from_memory(bytes).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
-        let mut levels = vec![(w, h, rgba_to_premul_bgra(img.as_raw()))];
-        while let Some((lw, lh, px)) = levels.last().filter(|l| l.0 > 1 && l.1 > 1) {
-            let next = (lw / 2, lh / 2, halve(px, *lw as usize, *lh as usize));
-            levels.push(next);
+        if w == 0 || h == 0 {
+            return None;
         }
-        let data: Vec<_> = levels.iter().map(|(w, _, px)| (w * 4, px.as_slice())).collect();
-        let srv = Self::create_srv_from_levels(&self.device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, &data).ok()?;
+        let srv = Self::create_mipmapped_bgra_srv(&self.device, w, h, rgba_to_premul_bgra(img.as_raw())).ok()?;
         self.bitmaps.insert(id, (srv.clone(), w, h));
         Some(srv)
     }
@@ -1093,15 +1149,64 @@ pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
     image::load_from_memory(bytes).ok().map(|i| (i.width(), i.height()))
 }
 
-/// A copy half the size, each pixel the average of four.
-fn halve(px: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(px.len() / 4);
-    for y in 0..h / 2 {
-        for x in 0..w / 2 {
-            let at = (y * 2 * w + x * 2) * 4;
-            for i in at..at + 4 {
-                let sum = px[i] as u32 + px[i + 4] as u32 + px[i + w * 4] as u32 + px[i + w * 4 + 4] as u32;
-                out.push(((sum + 2) / 4) as u8);
+/// Full D3D11 mip chain computed directly from level 0 via exact area-weighted integration,
+/// avoiding compounding blur and center drift on odd dimensions.
+fn build_mip_chain(w: u32, h: u32, base: Vec<u8>) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut levels = vec![(w, h, base)];
+    let (mut lw, mut lh) = (w, h);
+    while lw > 1 || lh > 1 {
+        lw = (lw / 2).max(1);
+        lh = (lh / 2).max(1);
+        let px = downsample_premul_bgra(&levels[0].2, w as usize, h as usize, lw as usize, lh as usize);
+        levels.push((lw, lh, px));
+    }
+    levels
+}
+
+fn downsample_premul_bgra(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 4];
+    let sx_scale = sw as f32 / dw as f32;
+    let sy_scale = sh as f32 / dh as f32;
+    for dy in 0..dh {
+        let y0 = dy as f32 * sy_scale;
+        let y1 = (dy + 1) as f32 * sy_scale;
+        let iy0 = (y0.floor() as usize).min(sh - 1);
+        let iy1 = (y1.ceil() as usize).min(sh);
+        for dx in 0..dw {
+            let x0 = dx as f32 * sx_scale;
+            let x1 = (dx + 1) as f32 * sx_scale;
+            let ix0 = (x0.floor() as usize).min(sw - 1);
+            let ix1 = (x1.ceil() as usize).min(sw);
+            let mut sum = [0.0f32; 4];
+            let mut w_sum = 0.0f32;
+            for sy in iy0..iy1 {
+                let wy = ((sy + 1) as f32).min(y1) - (sy as f32).max(y0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = sy * sw;
+                for sx in ix0..ix1 {
+                    let wx = ((sx + 1) as f32).min(x1) - (sx as f32).max(x0);
+                    let wt = wx * wy;
+                    if wt <= 0.0 {
+                        continue;
+                    }
+                    let at = (row + sx) * 4;
+                    sum[0] += src[at] as f32 * wt;
+                    sum[1] += src[at + 1] as f32 * wt;
+                    sum[2] += src[at + 2] as f32 * wt;
+                    sum[3] += src[at + 3] as f32 * wt;
+                    w_sum += wt;
+                }
+            }
+            if w_sum > 0.0 {
+                let inv = 1.0 / w_sum;
+                let a = (sum[3] * inv).round().clamp(0.0, 255.0) as u8;
+                let dst = (dy * dw + dx) * 4;
+                out[dst] = ((sum[0] * inv).round().clamp(0.0, 255.0) as u8).min(a);
+                out[dst + 1] = ((sum[1] * inv).round().clamp(0.0, 255.0) as u8).min(a);
+                out[dst + 2] = ((sum[2] * inv).round().clamp(0.0, 255.0) as u8).min(a);
+                out[dst + 3] = a;
             }
         }
     }
@@ -2395,5 +2500,49 @@ mod tests {
         assert_eq!(blurred[7 * 15 + 9], blurred[7 * 15 + 5]);
         assert_eq!(blurred[9 * 15 + 7], blurred[5 * 15 + 7]);
         assert_eq!(blurred[0], 0);
+    }
+
+    #[test]
+    fn mip_chain_preserves_symmetry_and_coverage_on_odd_sizes() {
+        // 72x72 centered symmetric white ring (like a 24x24 Lucide icon at 3x)
+        let mut base = vec![0u8; 72 * 72 * 4];
+        for y in 0..72 {
+            for x in 0..72 {
+                if ((18..54).contains(&x) && (y == 18 || y == 53)) || ((18..54).contains(&y) && (x == 18 || x == 53)) {
+                    let at = (y * 72 + x) * 4;
+                    base[at..at + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let chain = build_mip_chain(72, 72, base);
+        let dims: Vec<(u32, u32)> = chain.iter().map(|(w, h, _)| (*w, *h)).collect();
+        assert_eq!(dims, vec![(72, 72), (36, 36), (18, 18), (9, 9), (4, 4), (2, 2), (1, 1)]);
+        // 9x9 and 4x4 levels stay symmetric and non-empty
+        for &(w, _, ref px) in &chain[3..=4] {
+            let w = w as usize;
+            assert!(px.as_chunks::<4>().0.iter().any(|c| c[3] > 0));
+            for y in 0..w {
+                for x in 0..w {
+                    let a = px[(y * w + x) * 4 + 3];
+                    let mx = px[(y * w + (w - 1 - x)) * 4 + 3];
+                    let my = px[((w - 1 - y) * w + x) * 4 + 3];
+                    assert_eq!(a, mx, "horizontal asymmetry at {w}x{w} ({x},{y})");
+                    assert_eq!(a, my, "vertical asymmetry at {w}x{w} ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn goldman_ui_font_loads_into_private_collection() {
+        unsafe {
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let (collection, loader) = load_ui_fonts(&dwrite).unwrap();
+            let mut idx = 0u32;
+            let mut exists = BOOL(0);
+            collection.FindFamilyName(w!("GoldmanUI"), &mut idx, &mut exists).unwrap();
+            assert!(exists.as_bool(), "GoldmanUI family should exist in private collection");
+            let _ = dwrite.UnregisterFontFileLoader(&loader);
+        }
     }
 }

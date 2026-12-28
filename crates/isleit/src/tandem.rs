@@ -279,8 +279,8 @@ fn scene_for(state: &str, activity: &str) -> Option<Scene> {
 fn installed_exe(custom: &str) -> Option<PathBuf> {
     let mut places = vec![PathBuf::from(custom)];
     if let Some(local) = dirs::data_local_dir() {
-        places.push(local.join(r"Programs\Howl\howl.exe"));
-        places.push(local.join(r"Howl\howl.exe"));
+        places.push(local.join(r"Programs\Tandem\tandem.exe"));
+        places.push(local.join(r"Tandem\tandem.exe"));
     }
     places.into_iter().find(|p| p.is_file())
 }
@@ -327,7 +327,7 @@ impl Link {
                 return Err("Tandem is being tested.".into());
             }
         }
-        let mut line = json!({ "protocol": "howl-ipc/1", "call": call, "args": args }).to_string();
+        let mut line = json!({ "protocol": "tandem-ipc/1", "call": call, "args": args }).to_string();
         line.push('\n');
         pipe.write_all(line.as_bytes()).map_err(gone)?;
         Ok(BufReader::new(pipe))

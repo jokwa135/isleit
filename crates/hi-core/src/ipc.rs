@@ -10,16 +10,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::activity::LiveActivity;
 use crate::dock::Spot;
-use crate::settings::{IslandShape, NavStyle, PluginEntry, Theme, VolumeStyle};
+use crate::settings::{IslandShape, NavStyle, PluginEntry, Theme, VolumeStyle, is_own_id};
 
-/// Live dynamic dashboard card pushed by any external add-on or plugin (e.g. CLACKit, HyperDownload).
+/// Live dynamic dashboard card pushed by any external add-on or sibling `-it` app.
 #[derive(Clone, Debug)]
 pub struct LivePluginCard {
     pub id: String,
@@ -31,6 +31,20 @@ pub struct LivePluginCard {
     pub accent: Option<String>,
     pub pulse: bool,
     pub command: String,
+    /// Optional sender process ID; if the process exits without clearing, ISLEit prunes the card.
+    pub pid: Option<u32>,
+    /// Optional expiry duration in seconds since `updated_at`.
+    pub ttl_secs: Option<u32>,
+    pub updated_at: Timestamp,
+}
+
+impl LivePluginCard {
+    pub fn is_expired(&self, now: Timestamp) -> bool {
+        self.ttl_secs.is_some_and(|ttl| {
+            let age = now.duration_since(self.updated_at);
+            age >= SignedDuration::from_secs(ttl as i64)
+        })
+    }
 }
 
 /// Ephemeral Dynamic Island live alert banner (auto-dismisses after `duration_ms`).
@@ -328,12 +342,18 @@ where
             Ok(json!({"ok": true}))
         }
         "isleit.registerPlugin" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing id")?
+                .to_string();
+            if is_own_id(&id) {
+                return Err("reserved plugin id".into());
+            }
             let plugin = PluginEntry {
-                id: params
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or("missing id")?
-                    .to_string(),
+                id,
                 name: params
                     .get("name")
                     .and_then(Value::as_str)
@@ -371,12 +391,15 @@ where
             Ok(json!({"ok": true}))
         }
         "isleit.pushWidget" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing id")?
+                .to_string();
             let card = LivePluginCard {
-                id: params
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or("missing id")?
-                    .to_string(),
+                id,
                 title: params
                     .get("title")
                     .and_then(Value::as_str)
@@ -401,6 +424,16 @@ where
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+                pid: params
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&p| p > 0),
+                ttl_secs: params
+                    .get("ttl_secs")
+                    .and_then(Value::as_u64)
+                    .map(|v| v.clamp(5, 86_400) as u32),
+                updated_at: Timestamp::now(),
             };
             on_cmd(IpcCommand::PushWidget(card));
             Ok(json!({"ok": true}))
@@ -409,23 +442,32 @@ where
             let id = params
                 .get("id")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or("missing id")?
                 .to_string();
             on_cmd(IpcCommand::RemoveWidget(id));
             Ok(json!({"ok": true}))
         }
         "isleit.toast" => {
+            let title = params
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let value = params
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() && value.is_empty() {
+                return Err("missing title or value".into());
+            }
             let toast = LiveToast {
-                title: params
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                value: params
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+                title,
+                value,
                 accent: params.get("accent").and_then(Value::as_str).map(String::from),
                 duration_ms: params
                     .get("duration_ms")
@@ -531,5 +573,47 @@ mod tests {
         assert!(resp.contains("\"added\":1"), "{resp}");
         assert_eq!(received.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ecosystem_rpc_methods_dispatch_and_validate() {
+        let cmds = std::cell::RefCell::new(Vec::new());
+        let call = |method: &str, params: Value| dispatch_rpc(method, &params, &|c| cmds.borrow_mut().push(c));
+
+        assert!(call("isleit.pushWidget", json!({
+            "id": "clackit",
+            "title": "CLACKit",
+            "value": "Thocky",
+            "sub": "Linear · 80%",
+            "progress": 0.8,
+            "accent": "#F2D08F",
+            "pid": 1234,
+            "ttl_secs": 30
+        })).is_ok());
+        assert!(call("isleit.pushWidget", json!({ "id": "  " })).is_err());
+        assert!(call("isleit.removeWidget", json!({ "id": "clackit" })).is_ok());
+        assert!(call("isleit.toast", json!({ "title": "RGBit", "value": "Aurora", "duration_ms": 2000 })).is_ok());
+        assert!(call("isleit.toast", json!({ "title": "", "value": "" })).is_err());
+        assert!(call("isleit.registerPlugin", json!({
+            "id": "stackit",
+            "name": "STACKit",
+            "accent": "#60A5FA",
+            "command": "stackit.exe"
+        })).is_ok());
+        assert!(call("isleit.registerPlugin", json!({ "id": "isleit", "name": "Self" })).is_err());
+        assert!(call("isleit.activityUpdate", json!({ "id": "ripit-1", "label": "Downloading", "progress": 0.65 })).is_ok());
+        assert!(call("isleit.activityClear", json!({ "id": "ripit-1" })).is_ok());
+        assert!(call("isleit.shelfAdd", json!({ "paths": ["a.mp4", "b.mp4"] })).is_ok());
+
+        let cmds = cmds.into_inner();
+        assert_eq!(cmds.len(), 7);
+        if let IpcCommand::PushWidget(card) = &cmds[0] {
+            assert_eq!(card.pid, Some(1234));
+            assert_eq!(card.ttl_secs, Some(30));
+            assert!(!card.is_expired(card.updated_at + SignedDuration::from_secs(10)));
+            assert!(card.is_expired(card.updated_at + SignedDuration::from_secs(31)));
+        } else {
+            panic!("expected PushWidget");
+        }
     }
 }

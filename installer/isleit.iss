@@ -42,6 +42,7 @@ Name: "autostart"; Description: "Start ISLEit automatically with Windows"; Group
 Source: "..\target\release\isleit.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\INTEGRATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]

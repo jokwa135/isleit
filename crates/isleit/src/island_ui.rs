@@ -1574,17 +1574,29 @@ impl IslandUi {
                 };
                 let hov = self.is_hovered(cx, plug_y, cw, 40.0);
                 draw_glass_card(c, cx, plug_y, cw, 40.0, pal, (if hov && !card.command.is_empty() { 1.0 } else { 0.90 }) * a);
-                if let Some(kind) = card.badge.as_deref() {
-                    draw_peripheral_icon(c, &card.title, kind, cx + 6.0, plug_y + 6.5, 25.0, pal, a);
+                let is_periph_badge = card.badge.as_deref().is_some_and(|b| {
+                    card.id.starts_with("battray:") || is_peripheral_badge(b)
+                });
+                let text_x = if is_periph_badge {
+                    if let Some(kind) = card.badge.as_deref() {
+                        draw_peripheral_icon(c, &card.title, kind, cx + 6.0, plug_y + 6.5, 25.0, pal, a);
+                    }
+                    cx + 36.0
                 } else {
-                    draw_status_led(c, cx + 18.0, plug_y + 19.0, 3.5, ac);
-                }
+                    let dimmed = card.badge.as_deref().is_some_and(|b| b.eq_ignore_ascii_case("off"));
+                    let led_col = if dimmed { pal.muted_text.with_alpha(0.55 * a) } else { ac };
+                    draw_status_led(c, cx + 16.0, plug_y + 18.0, 3.6, led_col);
+                    cx + 28.0
+                };
                 if let Some(p) = card.progress {
                     draw_progress_bar(c, cx + 12.0, plug_y + 34.0, cw - 24.0, 3.0, p, tone, pal, a);
                 }
-                c.draw_glow_text_font(&pal.ui_font, &card.title, cx + 36.0, plug_y + 3.0, cw - 84.0, 16.0, 11.2, FontWeight::SemiBold, big, glow, TextAlign::Left);
-                c.draw_text_font(&pal.ui_font, &card.sub, cx + 36.0, plug_y + 17.0, cw - 84.0, 14.0, 10.0, FontWeight::Normal, small, TextAlign::Left);
-                c.draw_glow_text_font(&pal.display_font, &card.value, cx + cw - 52.0, plug_y + 9.0, 42.0, 20.0, 11.8, FontWeight::Bold, ac, val_glow, TextAlign::Right);
+                let val_max = (cw * 0.44).clamp(42.0, 96.0);
+                let val_w = (c.measure_text_width(&pal.display_font, &card.value, 11.8, FontWeight::Bold) + 6.0).clamp(42.0, val_max);
+                let text_w = (cx + cw - 12.0 - val_w - text_x).max(32.0);
+                c.draw_glow_text_font(&pal.ui_font, &card.title, text_x, plug_y + 3.0, text_w, 16.0, 11.2, FontWeight::SemiBold, big, glow, TextAlign::Left);
+                c.draw_text_font(&pal.ui_font, &card.sub, text_x, plug_y + 17.0, text_w, 14.0, 10.0, FontWeight::Normal, small, TextAlign::Left);
+                c.draw_glow_text_font(&pal.display_font, &card.value, cx + cw - 10.0 - val_w, plug_y + 9.0, val_w, 20.0, 11.8, FontWeight::Bold, ac, val_glow, TextAlign::Right);
                 if !card.command.is_empty() {
                     self.hits.push(HitTarget {
                         x: cx,
@@ -2681,6 +2693,27 @@ fn draw_spark_meter(
         glow,
         TextAlign::Right,
     );
+}
+
+fn is_peripheral_badge(badge: &str) -> bool {
+    matches!(
+        badge.trim().to_ascii_lowercase().as_str(),
+        "mouse"
+            | "headset"
+            | "headphones"
+            | "earbuds"
+            | "keyboard"
+            | "gamepad"
+            | "controller"
+            | "speaker"
+            | "phone"
+            | "smartphone"
+            | "laptop"
+            | "system"
+            | "pc"
+            | "ups"
+            | "bluetooth"
+    )
 }
 
 fn draw_speaker_icon(c: &mut Canvas<'_>, cx: f32, cy: f32, vol: f32, muted: bool, col: Color) {
