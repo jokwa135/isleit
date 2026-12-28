@@ -1037,16 +1037,12 @@ pub fn is_own_id(id: &str) -> bool {
 
 fn addon_display_meta(id: &str, raw_folder: &str) -> (String, Option<String>) {
     match id {
-        "battray" => ("BatTray".into(), Some("#4ADE80".into())),
-        "hyperclack" | "clackit" => ("CLACKit".into(), Some("#F2D08F".into())),
+        "clackit" => ("CLACKit".into(), Some("#F2D08F".into())),
         "stackit" => ("STACKit".into(), Some("#60A5FA".into())),
         "rgbit" => ("RGBit".into(), Some("#A78BFA".into())),
         "ripit" => ("RIPit".into(), Some("#F87171".into())),
         "wipeit" => ("WIPEit".into(), Some("#34D399".into())),
         "infraredit" => ("INFRAREDit".into(), Some("#FB7185".into())),
-        "hyperdownload" => ("HyperDownload".into(), Some("#60A5FA".into())),
-        "hypersnip" => ("HyperSnip".into(), Some("#D36468".into())),
-        "hypertask" => ("HyperTask".into(), Some("#A78BFA".into())),
         _ => {
             let mut chars = raw_folder.chars();
             let name = match chars.next() {
