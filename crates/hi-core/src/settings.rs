@@ -1232,6 +1232,7 @@ mod tests {
             ("RIPit", "ripit.exe"),
             ("WIPEit", "wipeit.exe"),
             ("INFRAREDit", "infraredit.exe"),
+            ("INTERPOLATEit", "interpolateit.exe"),
         ] {
             let dir = programs.join(folder);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1241,7 +1242,7 @@ mod tests {
         assert_eq!(s.effective_font(), "GoldmanUI");
         s.load_plugins_from(&tmp.join("plugins"), &[], Some(&programs));
         let names: Vec<&str> = s.plugins.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, vec!["CLACKit", "STACKit", "RGBit", "RIPit", "WIPEit", "INFRAREDit"]);
+        assert_eq!(names, vec!["CLACKit", "STACKit", "RGBit", "RIPit", "WIPEit", "INFRAREDit", "INTERPOLATEit"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

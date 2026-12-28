@@ -1,6 +1,6 @@
 # Integrating Apps & Plugins with ISLEit
 
-ISLEit exposes zero-friction integration paths for the entire **`-it` suite** (**CLACKit**, **STACKit**, **RGBit**, **RIPit**, **WIPEit**, **INFRAREDit**), **BatTray**, **Rustyfiles**, and any third-party desktop app or script.
+ISLEit exposes zero-friction integration paths for the entire **`-it` suite** (**CLACKit**, **STACKit**, **RGBit**, **RIPit**, **WIPEit**, **INFRAREDit**, **INTERPOLATEit**) and any third-party desktop app or script.
 
 ---
 
@@ -19,8 +19,8 @@ ISLEit automatically discovers installed apps from three locations:
 | **RGBit** | `rgbit` | `#A78BFA` | Live card (active lighting scene/preset) + lighting change toasts |
 | **RIPit** | `ripit` | `#F87171` | Live download/rip progress (`activityUpdate` / `pushWidget`) + completion toasts + `shelfAdd` |
 | **WIPEit** | `wipeit` | `#34D399` | Live cleanup progress (`activityUpdate`) + reclaimed-space toasts |
-| **INFRAREDit** | `infraredit` | `#FB7185` | Live card (active thermal/IR preset or device) + quick-action toasts |
-| **BatTray** | `battray` | `#4ADE80` | Built-in Battery tab + live peripheral cards with discharge sparklines |
+| **INFRAREDit** | `infraredit` | `#FB7185` | Live card (active IR remote & armed/sending state) + blast/capture toasts |
+| **INTERPOLATEit** | `interpolateit` | `#38BDF8` | Live card (playback FPS & target) + export `activityUpdate` + `shelfAdd` |
 
 ---
 

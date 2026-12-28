@@ -83,15 +83,15 @@
 - **Click Behind It**: Press `Ctrl` over the island to turn it see-through and click straight through to whatever sits underneath.
 - **Full Visual Customization**: Opacity, Frost, Tint, Refraction, and Saturation sliders, per-mode Background, Big Text, Small Text, Rim Glow, and Text Glow colors (native OS color pickers), plus live Rustyfiles theme & font sync.
 - **Live Small-Screen Dashboard**: `Live`, `Media` (SMTC + live spectrum), `Battery` (BatTray peripherals + discharge sparklines), `Focus` (Pomodoro ring + WASAPI Zen noise + dim overlay), `Mixer` (Master + per-app WASAPI), `Shelf` (drag-and-drop + Quick Zip), `Clips`, `Notes`, `Inbox` (standalone OS notification capture with click-to-open), `Add-ons`, `Clock` (12h/24h + customizable World Clocks), and `Tandem`.
-- **Full `-it` Ecosystem Integration**: Auto-discovers and displays live cards, progress, and toasts from **CLACKit**, **STACKit**, **RGBit**, **RIPit**, **WIPEit**, **INFRAREDit**, **BatTray**, and **Rustyfiles** over one-line CLI flags (`--toast`, `--push`, `--clear`), drop-in manifests, and a local JSON-RPC 2.0 server with automatic stale-card cleanup. See [docs/INTEGRATION.md](docs/INTEGRATION.md).
+- **Full `-it` Ecosystem Integration**: Auto-discovers and displays live cards, progress, and toasts from **CLACKit**, **STACKit**, **RGBit**, **RIPit**, **WIPEit**, **INFRAREDit**, **INTERPOLATEit**, and third-party plugins over one-line CLI flags (`--toast`, `--push`, `--clear`), drop-in manifests, and a local JSON-RPC 2.0 server with automatic stale-card cleanup. See [docs/INTEGRATION.md](docs/INTEGRATION.md).
 - **Screenshot-Safe**: Participates in Rustyfiles' cross-process reveal handshake (`Local\rustyfiles.glass.reveal.v1`) and detects Windows Snipping Tool / `Win+Shift+S` / PrintScreen / ShareX.
 
 ## Download & Install
 
 Grab the latest release from [GitHub Releases](https://github.com/jokwa135/isleit/releases):
 
-- **Installer (Recommended)**: Run `ISLEit-Setup-0.3.1-x64.exe` for a per-user Windows install with optional autostart and Start Menu shortcut.
-- **Portable**: Download `isleit-0.3.1-win-x64.zip`, extract, and run `isleit.exe` (or run `install.ps1` to install into `%LOCALAPPDATA%\Programs\ISLEit` and sync the Rustyfiles add-on slot if present).
+- **Installer (Recommended)**: Run `ISLEit-Setup-0.3.2-x64.exe` for a per-user Windows install with optional autostart and Start Menu shortcut.
+- **Portable**: Download `isleit-0.3.2-win-x64.zip`, extract, and run `isleit.exe` (or run `install.ps1` to install into `%LOCALAPPDATA%\Programs\ISLEit` and sync the Rustyfiles add-on slot if present).
 
 ## Building & Testing
 
