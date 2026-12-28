@@ -76,6 +76,7 @@ fn prettify_app_stem(stem: &str) -> String {
         "ripit" => "RIPit".into(),
         "wipeit" => "WIPEit".into(),
         "infraredit" => "INFRAREDit".into(),
+        "interpolateit" => "INTERPOLATEit".into(),
         "isleit" => "ISLEit".into(),
         "spotify" => "Spotify".into(),
         "discord" => "Discord".into(),

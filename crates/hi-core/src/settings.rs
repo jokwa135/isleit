@@ -1029,6 +1029,7 @@ const SIBLING_APPS: &[(&str, &str)] = &[
     ("ripit", "RIPit"),
     ("wipeit", "WIPEit"),
     ("infraredit", "INFRAREDit"),
+    ("interpolateit", "INTERPOLATEit"),
 ];
 
 pub fn is_own_id(id: &str) -> bool {
@@ -1043,6 +1044,7 @@ fn addon_display_meta(id: &str, raw_folder: &str) -> (String, Option<String>) {
         "ripit" => ("RIPit".into(), Some("#F87171".into())),
         "wipeit" => ("WIPEit".into(), Some("#34D399".into())),
         "infraredit" => ("INFRAREDit".into(), Some("#FB7185".into())),
+        "interpolateit" => ("INTERPOLATEit".into(), Some("#38BDF8".into())),
         _ => {
             let mut chars = raw_folder.chars();
             let name = match chars.next() {
